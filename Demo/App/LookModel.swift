@@ -33,6 +33,7 @@ final class LookModel {
     var style: ChartStyle {
         var style = ChartStyle()
         style.showsPriceLabels = !cleanCapture
+        style.showsTimeLabels = !cleanCapture
         return style
     }
 

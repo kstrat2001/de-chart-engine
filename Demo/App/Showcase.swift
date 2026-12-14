@@ -29,11 +29,19 @@ final class Showcase {
             edits(&effects)
             return effects
         }
+        let bare = with(.classic) { $0.setEnabled(false, "grid") }
         func wave(_ p: Double, cycles: Double = 1) -> Float { Float(0.5 - 0.5 * cos(p * cycles * 2 * .pi)) }
 
         return [
-            Step(caption: "Metal 4 candlesticks", duration: 6, series: .candles, look: ChartPreset.classic.effects, visibleCount: 140),
-            Step(caption: "Zoom", duration: 5, series: .candles, look: ChartPreset.classic.effects, visibleCount: 60),
+            Step(caption: "Metal 4 candlesticks", duration: 6, series: .candles, look: bare, visibleCount: 140),
+            Step(caption: "Zoom", duration: 5, series: .candles, look: bare, visibleCount: 60),
+            Step(caption: "Price and time grid", duration: 6, series: .candles, look: ChartPreset.classic.effects, visibleCount: 100),
+            Step(caption: "Grid style", duration: 7, series: .candles, look: ChartPreset.classic.effects, visibleCount: 90) { e, p in
+                e.set(.float(0.08 + 0.22 * wave(p)), "grid", "opacity")
+                e.set(.float(0.5 + 0.5 * wave(p)), "grid", "majorBoost")
+                e.set(.color([0.62 - 0.3 * wave(p), 0.70 + 0.1 * wave(p), 0.82, 1]), "grid", "color")
+                e.set(.toggle(p > 0.55), "grid", "dashed")
+            },
             Step(caption: "Line over candles", duration: 5, series: .candlesAndLine,
                  look: with(.classic) { $0.setEnabled(false, "glow"); $0.set(.toggle(false), "line", "fill") }, visibleCount: 100),
             Step(caption: "Antialiased line", duration: 4, series: .line, look: ChartPreset.minimal.effects, visibleCount: 160),
