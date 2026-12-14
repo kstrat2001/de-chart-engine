@@ -37,3 +37,7 @@ build/
 .idea/
 *.swp
 *~
+
+# Recordings
+*.mov
+*.mp4

@@ -1,16 +1,18 @@
 # DEChartEngine
 
-A native Metal 4 candlestick charting engine for SwiftUI on macOS and iOS.
+A native Metal 4 charting engine for SwiftUI on macOS and iOS: candlesticks, antialiased lines, and GPU effects such as glow.
 
-DEChartEngine draws OHLCV candles on the GPU and wraps them in a SwiftUI view. It has no networking and makes no assumptions about where your data comes from: you hand it an array of `ChartCandle` values.
+DEChartEngine has no networking and makes no assumptions about where your data comes from: you hand it an array of `ChartCandle` values.
 
 ## Features
 
 - GPU-rendered candlesticks (body and wick) using Metal 4
-- SwiftUI `ChartView` backed by `MTKView`
-- Pan, zoom, and follow-latest behavior
-- Auto-scaled price range with price labels
-- Customizable colors and sizes via `ChartStyle`
+- Line series with round joins and caps, antialiased at any width, with an optional gradient area fill
+- Candles, line, or a line over candles, sharing one viewport
+- Glow effect with falloff, core heat, and an animated pulse
+- Effect parameters described by manifests (name, type, default, range), so UIs can be generated from them
+- Presets saved and loaded as versioned JSON
+- SwiftUI `ChartView` with pan, zoom, follow-latest, and price labels
 - Offscreen rendering to `CGImage` for snapshots and tests
 
 ## Requirements
@@ -23,13 +25,11 @@ DEChartEngine draws OHLCV candles on the GPU and wraps them in a SwiftUI view. I
 
 The iOS Simulator doesn't expose the Metal 4 command APIs, so the engine falls back to the classic Metal command queue there. macOS and physical devices use Metal 4.
 
-If renderer setup fails, the chart stays blank and `CandleRenderer.setupError` describes the problem.
+If renderer setup fails, the chart stays blank and `ChartRenderer.setupError` describes the problem.
 
 ## Installation
 
 DEChartEngine is distributed with Swift Package Manager.
-
-### Package.swift
 
 ```swift
 dependencies: [
@@ -45,12 +45,7 @@ targets: [
 ]
 ```
 
-### Xcode
-
-1. Choose **File > Add Package Dependencies…**
-2. Enter `https://github.com/kstrat2001/de-chart-engine`.
-3. Set the dependency rule to **Up to Next Major Version**, starting at `0.1.0`.
-4. Add the **DEChartEngine** library to your app target.
+In Xcode, choose **File > Add Package Dependencies…**, enter `https://github.com/kstrat2001/de-chart-engine`, and add the **DEChartEngine** library to your app target.
 
 ## Usage
 
@@ -58,45 +53,78 @@ targets: [
 import DEChartEngine
 import SwiftUI
 
-struct CandleChart: View {
+struct PriceChart: View {
     let candles: [ChartCandle]
     @State private var viewport = ChartViewport(visibleCount: 150)
 
     var body: some View {
-        ChartView(candles: candles, viewport: $viewport)
+        ChartView(candles: candles, viewport: $viewport, series: .candlesAndLine, effects: ChartPreset.neon.effects)
             .frame(minWidth: 480, minHeight: 320)
     }
 }
 ```
 
-`ChartView(candles:)` works too. Without a viewport binding, the view manages its own pan and zoom state.
+- `series`: `.candles` (default), `.line`, or `.candlesAndLine`.
+- `lineValues`: values to plot as the line, one per candle. Defaults to the closes.
+- `effects`: a `ChartEffects` value. Defaults to the built-in defaults.
+- Without a viewport binding, `ChartView(candles:)` manages its own pan and zoom.
 
-Create candles from whatever data source you use:
+`ChartViewport` describes the visible window: `visibleCount` (default 120, clamped between 10 and 3000) and `rightEdge` (`nil` follows the newest candle).
+
+### Effects
+
+Each effect has an `EffectManifest` listing its parameters. `EffectLibrary.builtIn` holds the built-in ones:
+
+| Effect | Parameters |
+|---|---|
+| `line` | `width`, `color`, `fill`, `fillOpacity`, `fillFade` |
+| `glow` | `intensity`, `radius`, `falloff`, `color`, `coreHeat`, `pulseSpeed`, `pulseAmount` |
+
+Each parameter is a float with a range, a toggle, or a color, with a default and a help string. Values are clamped to the manifest, and missing values fall back to defaults.
 
 ```swift
-let candle = ChartCandle(
-    time: date,
-    open: 100,
-    high: 103,
-    low: 99,
-    close: 102,
-    volume: 12.5
-)
+var effects = ChartEffects.standard
+effects.set(.float(24), "glow", "radius")
+effects.set(.color([1, 0.5, 0.2, 1]), "glow", "color")
+effects.setEnabled(false, "glow")
+
+// Blend between two looks, for example to animate a transition.
+let halfway = ChartEffects.interpolate(ChartPreset.minimal.effects, ChartPreset.neon.effects, 0.5)
 ```
 
-`ChartViewport` describes the visible window:
+### Presets
 
-- `visibleCount`: how many candles fit across the view (default 120, clamped between 10 and 3000).
-- `rightEdge`: the candle index at the right edge. `nil` follows the newest candle.
+A `ChartPreset` is a named set of effect values and, optionally, a series. Built-in presets: `classic`, `neon`, `ember`, `synthwave`, `minimal`.
+
+```swift
+let data = try ChartPreset(name: "Mine", series: .line, effects: effects).jsonData()
+let preset = try ChartPreset(jsonData: data)
+```
+
+```json
+{
+  "format": "dechart.preset",
+  "version": 1,
+  "name": "Mine",
+  "series": ["line"],
+  "effects": [
+    { "id": "line", "enabled": true, "values": { "width": 2, "color": [0.35, 0.85, 1, 1], "fill": true } },
+    { "id": "glow", "enabled": true, "values": { "radius": 24, "intensity": 0.9 } }
+  ]
+}
+```
+
+Colors are `[r, g, b, a]` from 0 to 1. Loading rejects files with another `format` or a newer `version`.
 
 ### Snapshots
 
-`CandleRenderer` can render offscreen. It is main-actor isolated.
+`ChartRenderer` can render offscreen. It is main-actor isolated.
 
 ```swift
-let renderer = CandleRenderer()
+let renderer = ChartRenderer()
 renderer.candles = candles
-renderer.viewport = ChartViewport(visibleCount: 150)
+renderer.series = .line
+renderer.effects = ChartPreset.neon.effects
 let image: CGImage? = renderer.snapshot(width: 1600, height: 800)
 ```
 
@@ -110,28 +138,52 @@ let image: CGImage? = renderer.snapshot(width: 1600, height: 800)
 | Horizontal scroll (macOS) | Pan |
 | Double-click or double-tap | Return to the newest candle, keeping the zoom level |
 
-Panning back in time stops following live updates. Panning forward to the right edge, or double-clicking, resumes following.
-
 ## Architecture
 
-- **View.** `ChartView` hosts an `MTKView` through `NSViewRepresentable` on macOS and `UIViewRepresentable` on iOS, and maps gestures onto `ChartViewport`.
-- **Renderer.** `CandleRenderer` copies the visible candles into a per-frame shared buffer and draws them with one instanced draw call, 12 vertices per candle (a wick quad and a body quad). Prices are uploaded relative to the bottom of the visible range to preserve float32 precision.
-- **Metal 4.** The renderer uses the Metal 4 command model: `MTL4CommandQueue`, command allocators, argument tables, and residency sets, with three frames in flight. Frames are dropped rather than blocking the main thread when the GPU falls behind.
-- **Shaders.** The shaders in `Sources/DEChartEngine/Shaders/` ship as source files and are compiled at runtime with Metal Shading Language 4.0. This keeps the package buildable without Xcode's optional Metal Toolchain download, and is the path planned for user-supplied effect shaders.
+- **View.** `ChartView` hosts an `MTKView` and maps gestures onto `ChartViewport`.
+- **Renderer.** `ChartRenderer` writes the visible candles and line points into a per-frame shared buffer. Candles are one instanced draw call. Prices are uploaded relative to the visible range to preserve float32 precision.
+- **Lines and glow.** Each line segment is a quad around a capsule whose distance field is evaluated in the fragment shader, so joins, caps, antialiasing, and glow come from the same distance. Segments render into a memoryless layer with max blending and are composited in tile memory, so overlapping segments don't double up.
+- **Metal 4.** `MTL4CommandQueue`, command allocators, argument tables, and residency sets, with three frames in flight. Frames are dropped rather than blocking the main thread when the GPU falls behind.
+- **Shaders.** The shaders in `Sources/DEChartEngine/Shaders/` ship as source and are compiled at runtime with Metal Shading Language 4.0, so the package builds without Xcode's optional Metal Toolchain download.
+
+## Demo app
+
+`Demo/` contains a macOS and iOS demo app that uses every feature. It isn't part of the package. It adds a `DEMarketData` package with a read-only Hyperliquid source and a deterministic replay source.
+
+```sh
+brew install xcodegen
+cd Demo
+xcodegen generate
+open DEChart.xcodeproj
+```
+
+Run the **DEChart** scheme. The toolbar switches data source, market, interval, and series. The sliders button opens the effects panel, which is generated from the manifests and saves and loads presets as JSON.
+
+Launch arguments, useful for recording:
+
+| Argument | Effect |
+|---|---|
+| `--replay` | Start on replay data |
+| `--series candles\|line\|both` | Initial series |
+| `--preset <name>` | Apply a built-in preset |
+| `--effects` | Open the effects panel |
+| `--showcase` | Run the scripted feature tour on replay data (also **Demo > Run Showcase**, ⌘R) |
+| `--clean` | Hide controls and labels (⌘⇧H) |
+| `--captions` | Show captions during the showcase |
+| `--render-showcase <dir>` | Render the tour offscreen to PNG frames, then quit |
 
 ## Tests
 
-From the repository root:
-
 ```sh
 xcodebuild -scheme DEChartEngine -destination 'platform=macOS' test
+(cd Demo/DEMarketData && swift test)
 ```
 
-The tests cover viewport math and an offscreen render that checks that candle pixels are drawn.
+The engine tests cover viewport math, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, and glow.
 
 ## Versioning
 
-Releases are git tags that follow [Semantic Versioning](https://semver.org), starting at `0.1.0`. Before 1.0, minor releases may include breaking API changes.
+Releases are git tags that follow [Semantic Versioning](https://semver.org). Before 1.0, minor releases may include breaking API changes. `CandleRenderer` is now a deprecated alias for `ChartRenderer`.
 
 ## Contributing
 
@@ -141,10 +193,10 @@ Please open an issue before starting larger changes. Keep the engine free of net
 
 Planned, not yet implemented:
 
+- Custom effect shaders loaded at runtime, using the same manifest and preset format
 - Depth chart
 - Order book heatmap
 - Playback of historical data at variable speed
-- Effects system with custom shaders, standardized shader parameters, and saved presets
 
 ## License
 
