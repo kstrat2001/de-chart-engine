@@ -196,6 +196,7 @@ private func candles(count: Int, interval: Double) -> [ChartCandle] {
         var effects = ChartEffects.standard
         effects.set(.float(0.6), "grid", "opacity")
         effects.setEnabled(false, "grid")
+        effects.setEnabled(false, "live")
         renderer.effects = effects
         let off = try ChartRendererTests.pixels(try #require(renderer.snapshot(width: 600, height: 300)))
         effects.setEnabled(true, "grid")

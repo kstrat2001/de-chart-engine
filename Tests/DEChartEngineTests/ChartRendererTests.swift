@@ -49,6 +49,7 @@ import Testing
         effects.set(.color([1, 1, 0, 1]), "line", "color")     // yellow core
         effects.set(.color([0, 0, 1, 1]), "glow", "color")     // blue glow
         effects.set(.float(1.5), "glow", "intensity")
+        effects.setEnabled(false, "live")                       // its price line is drawn in the candle colors
         renderer.effects = effects
         let lit = try Self.pixels(try #require(renderer.snapshot(width: 400, height: 200)))
         let core = Self.count(lit) { r, g, b in r > 200 && g > 200 }

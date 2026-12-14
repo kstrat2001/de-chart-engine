@@ -31,6 +31,8 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public var effects: ChartEffects = .standard { didSet { core.update { $0.effects = effects } } }
     public var viewport = ChartViewport() { didSet { core.update { $0.viewport = viewport } } }
     public var style = ChartStyle() { didSet { core.update { $0.style = style } } }
+    /// Receives the last price's position for a SwiftUI label (see ChartLiveState).
+    public var liveState: ChartLiveState? { didSet { core.update { $0.liveState = liveState } } }
     /// Set when setup failed (for example on a GPU without Metal 4).
     public var setupError: String? { core.setupError }
 
@@ -124,6 +126,7 @@ struct RenderInputs: Sendable {
     var viewport = ChartViewport()
     var style = ChartStyle()
     var dataVersion = 0
+    var liveState: ChartLiveState?
     var scale: Float = 2
     var targetFPS = 120
 }
@@ -217,6 +220,9 @@ final class ChartRenderCore: @unchecked Sendable {
     private var frameBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
     private var candleBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
     private var lineBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
+    // The forming candle's drawn values; written over the uploaded targets every frame.
+    private var animator = LiveCandleAnimator()
+    private var lastAnimationTime: Double?
     /// First sample each slot still needs to copy (Int.max = up to date).
     private var candleDirty = Array(repeating: 0, count: framesInFlight)
     private var lineDirty = Array(repeating: 0, count: framesInFlight)
@@ -534,6 +540,7 @@ final class ChartRenderCore: @unchecked Sendable {
         var lineRange: Range<Int>
         var gridCount: Int
         var gridOffset: Int
+        var hasPriceLine: Bool
         var drawFill: Bool
     }
 
@@ -549,7 +556,10 @@ final class ChartRenderCore: @unchecked Sendable {
         var size: SIMD2<Float>
         var scale: Float
         var effects: ChartEffects
-        var dataVersion: Int
+        /// Candle count and first/last time: what the time axis depends on (values don't matter to the grid).
+        var count: Int
+        var firstTime: Date?
+        var lastTime: Date?
     }
 
     private func layer(width: Int, height: Int) -> (any MTLTexture)? {
@@ -575,7 +585,7 @@ final class ChartRenderCore: @unchecked Sendable {
     }
 
     /// Writes this frame's uniforms (and the grid when it changed) and brings the slot's data up to date.
-    private func prepareFrame(slot: Int, state: RenderInputs, size: CGSize, scale: Float, time: Float) -> Frame? {
+    private func prepareFrame(slot: Int, state: RenderInputs, size: CGSize, scale: Float, time: Float, animate: Bool) -> Frame? {
         guard let device else { return nil }
         syncData(state)
         let series = state.series, effects = state.effects, style = state.style
@@ -593,7 +603,8 @@ final class ChartRenderCore: @unchecked Sendable {
         let lineRange = showLine ? lineFirst..<max(lineFirst, min(line.count, last + 1)) : 0..<0
 
         let gridOffset = Self.headerSize
-        let needed = gridOffset + GridGeometry.maxLines * MemoryLayout<GridLineInstance>.stride
+        // One extra instance after the grid lines: the last-price line.
+        let needed = gridOffset + (GridGeometry.maxLines + 1) * MemoryLayout<GridLineInstance>.stride
         var buffer = frameBuffers[slot]
         if buffer == nil || buffer!.length < needed {
             let new = device.makeBuffer(length: max(needed, 16_384), options: .storageModeShared)
@@ -604,7 +615,52 @@ final class ChartRenderCore: @unchecked Sendable {
             buffer = new
         }
         guard let buffer else { return nil }
+
+        // The forming candle eases toward its target; everything else is drawn as uploaded.
+        let live = effects.isEnabled("live")
+        let smoothing = Double(effects.float("live", "smoothing"))
+        if live && animate && !candles.isEmpty {
+            let now = CACurrentMediaTime()
+            let dt = lastAnimationTime.map { min(max(now - $0, 0), 0.1) } ?? 0
+            lastAnimationTime = now
+            let c = candles
+            let retired = animator.advance(count: c.count, target: { SIMD4(c[$0].open, c[$0].high, c[$0].low, c[$0].close) },
+                                           dt: dt, smoothing: smoothing, epsilon: (range.max - range.min) * 5e-5)
+            for s in 0..<Self.framesInFlight { for i in retired { candleDirty[s] = min(candleDirty[s], i); lineDirty[s] = min(lineDirty[s], i) } }
+        } else if animate || !live {
+            lastAnimationTime = nil
+            for i in animator.reset() { for s in 0..<Self.framesInFlight { candleDirty[s] = min(candleDirty[s], i); lineDirty[s] = min(lineDirty[s], i) } }
+        } else if let first = animator.displayed.keys.min() {
+            // Offscreen snapshot: draw the targets, and let the next on-screen frame rewrite the drawn values.
+            candleDirty[slot] = min(candleDirty[slot], first)
+            lineDirty[slot] = min(lineDirty[slot], first)
+        }
         let data = uploadData(slot: slot)
+        if live && animate {
+            if let cb = data.candles {
+                let p = cb.contents().bindMemory(to: SIMD4<Float>.self, capacity: candles.count)
+                for (i, d) in animator.displayed where i < candles.count {
+                    p[i] = SIMD4(Float(d.x - base), Float(d.y - base), Float(d.z - base), Float(d.w - base))
+                }
+            }
+            if state.lineValues == nil, let lb = data.line {
+                let p = lb.contents().bindMemory(to: Float.self, capacity: line.count)
+                for (i, d) in animator.displayed where i < line.count { p[i] = Float(d.w - base) }
+            }
+        }
+        // The last price: drawn value of the newest candle (or the line's last value), and its direction.
+        var lastValue: Double?
+        var lastIsUp = true
+        if live {
+            if state.lineValues == nil, let newest = candles.indices.last {
+                let d = (animate ? animator.displayed[newest] : nil) ?? SIMD4(candles[newest].open, candles[newest].high, candles[newest].low, candles[newest].close)
+                lastValue = d.w
+                lastIsUp = d.w >= d.x
+            } else if line.count >= 2 {
+                lastValue = line[line.count - 1]
+                lastIsUp = line[line.count - 1] >= line[line.count - 2]
+            }
+        }
 
         // The camera: x in samples relative to an integer origin (exact in float), y relative to the data base.
         let viewportSize = SIMD2(Float(size.width), Float(size.height))
@@ -617,7 +673,9 @@ final class ChartRenderCore: @unchecked Sendable {
             bodyFraction: style.bodyFraction,
             wickWidthPx: max(1, style.wickWidth * scale),
             xOrigin: Int32(first),
-            pad: 0,
+            liveIndex: live && showCandles ? Int32(candles.count - 1) : -1,
+            livePulse: live ? effects.float("live", "pulse") : 0,
+            livePhase: Float((Double(time) * Double(effects.float("live", "pulseSpeed"))).truncatingRemainder(dividingBy: 1) * 2 * .pi),
             upColor: style.up,
             downColor: style.down)
         buffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<ChartUniforms>.size)
@@ -626,7 +684,7 @@ final class ChartRenderCore: @unchecked Sendable {
 
         // Gridlines come from the same tick computation as ChartView's axis labels; rebuilt only when their inputs change.
         let key = GridKey(lo: lo, hi: hi, min: range.min, max: range.max, size: viewportSize, scale: scale,
-                          effects: effects, dataVersion: dataVersion)
+                          effects: effects, count: candles.count, firstTime: candles.first?.time, lastTime: candles.last?.time)
         if slotGridKey[slot] != key {
             if grid?.key != key {
                 var lines: [GridLineInstance] = []
@@ -645,9 +703,35 @@ final class ChartRenderCore: @unchecked Sendable {
             slotGridCount[slot] = lines.count
         }
 
+        // Last-price line (one more instance after the grid lines) and the label's position.
+        var hasPriceLine = false
+        var labelState = ChartLiveState.Snapshot()
+        if let value = lastValue, range.max > range.min, value >= range.min, value <= range.max {
+            let fraction = (value - range.min) / (range.max - range.min)
+            let color = lastIsUp ? style.up : style.down
+            if effects.bool("live", "priceLine") {
+                let thickness = max(1, scale.rounded())
+                let y = (Float(fraction) * viewportSize.y - thickness / 2).rounded()
+                let a = color.w * effects.float("live", "lineOpacity")
+                var instance = GridLineInstance(rect: SIMD4(0, y, viewportSize.x, y + thickness),
+                                                color: SIMD4(color.x * a, color.y * a, color.z * a, a),
+                                                dash: SIMD4(8 * scale, 5 * scale, 0, 0))
+                (buffer.contents() + gridOffset + slotGridCount[slot] * MemoryLayout<GridLineInstance>.stride)
+                    .copyMemory(from: &instance, byteCount: MemoryLayout<GridLineInstance>.stride)
+                hasPriceLine = true
+            }
+            if effects.bool("live", "label") {
+                let target = candles.last?.close ?? value
+                let step = GridTicks.niceStep(span: range.max - range.min, targetCount: min(max(Int(Double(size.height) / Double(scale) / 64), 2), 14))
+                labelState = .init(isVisible: true, yFraction: fraction, price: state.lineValues == nil ? target : value, isUp: lastIsUp,
+                                   fractionDigits: max(0, Int(-floor(log10(step) + 1e-9))))
+            }
+        }
+        state.liveState?.set(labelState)
+
         return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line,
                      candleRange: candleRange, lineRange: lineRange,
-                     gridCount: slotGridCount[slot], gridOffset: gridOffset,
+                     gridCount: slotGridCount[slot], gridOffset: gridOffset, hasPriceLine: hasPriceLine,
                      drawFill: lineUniforms.fillTopAlpha > 0.001)
     }
 
@@ -670,6 +754,10 @@ final class ChartRenderCore: @unchecked Sendable {
         if !frame.candleRange.isEmpty {
             setPipeline(pipelines.candle)
             draw(.triangle, 0, 12, frame.candleRange.count, frame.candleRange.lowerBound)
+        }
+        if frame.hasPriceLine {
+            setPipeline(pipelines.grid)
+            draw(.triangle, 0, 6, 1, frame.gridCount)
         }
         if hasLine {
             setPipeline(pipelines.line)
@@ -700,7 +788,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let size = CGSize(width: texture.width, height: texture.height)
         let tPrepare = CACurrentMediaTime()
         let prepareInterval = signposter.beginInterval("Prepare")
-        let frame = prepareFrame(slot: slot, state: state, size: size, scale: scale, time: time)
+        let frame = prepareFrame(slot: slot, state: state, size: size, scale: scale, time: time, animate: drawable != nil)
         signposter.endInterval("Prepare", prepareInterval)
         let tEncode = CACurrentMediaTime()
         timing.prepare = tEncode - tPrepare

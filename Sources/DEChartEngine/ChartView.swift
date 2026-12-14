@@ -12,6 +12,7 @@ public struct ChartView: View {
     private let style: ChartStyle
     @State private var internalViewport = ChartViewport()
     @State private var gestureStart: ChartViewport?
+    @State private var liveState = ChartLiveState()
     private let externalViewport: Binding<ChartViewport>?
 
     /// Creates a chart whose pan/zoom state is kept inside the view.
@@ -85,11 +86,16 @@ public struct ChartView: View {
                                showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
                         .equatable()
                 }
+                .overlay {
+                    if effects.isEnabled("live") && effects.bool("live", "label") {
+                        LastPriceLabel(state: liveState, size: geo.size, up: style.up, down: style.down)
+                    }
+                }
         }
     }
 
     private var content: ChartContent {
-        ChartContent(candles: candles, lineValues: lineValues, series: series, effects: effects, style: style)
+        ChartContent(candles: candles, lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState)
     }
 
     private var viewportBinding: Binding<ChartViewport> {
@@ -147,6 +153,34 @@ struct AxisLabels: View, Equatable {
     }
 }
 
+/// The last price on the right edge, colored by direction. Reads the render thread's position every frame,
+/// so it moves with the easing candle and price line.
+struct LastPriceLabel: View {
+    let state: ChartLiveState
+    let size: CGSize
+    let up: SIMD4<Float>
+    let down: SIMD4<Float>
+
+    var body: some View {
+        TimelineView(.animation) { _ in
+            let s = state.snapshot
+            if s.isVisible {
+                let c = s.isUp ? up : down
+                Text(state.text)
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color(.sRGB, red: Double(c.x), green: Double(c.y), blue: Double(c.z), opacity: 0.9),
+                                in: RoundedRectangle(cornerRadius: 3))
+                    .frame(width: 90, alignment: .trailing)
+                    .position(x: size.width - 51, y: size.height * (1 - s.yFraction))
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
+
 /// Everything the renderer draws, passed through the representable as one value.
 struct ChartContent {
     var candles: [ChartCandle]
@@ -154,6 +188,7 @@ struct ChartContent {
     var series: ChartSeries
     var effects: ChartEffects
     var style: ChartStyle
+    var liveState: ChartLiveState?
 
     @MainActor func apply(to renderer: ChartRenderer, viewport: ChartViewport) {
         let recorder = ChartPerfMonitor.recorder
@@ -168,6 +203,7 @@ struct ChartContent {
         renderer.series = series
         renderer.effects = effects
         renderer.style = style
+        if renderer.liveState !== liveState { renderer.liveState = liveState }
         renderer.viewport = viewport
     }
 }

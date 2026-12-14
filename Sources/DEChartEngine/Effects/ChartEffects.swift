@@ -50,7 +50,21 @@ public enum EffectLibrary {
             .toggle("vertical", "Time lines", default: true, help: "Vertical lines at hour, day or month boundaries."),
         ])
 
-    public static let builtIn: [EffectManifest] = [line, glow, grid]
+    /// The forming candle: eased toward each new price, a live-price line and its label.
+    public static let live = EffectManifest(
+        id: "live",
+        name: "Live candle",
+        summary: "The forming candle eases to each new price instead of jumping, with a last-price line and label.",
+        parameters: [
+            .float("smoothing", "Smoothing", default: 0.12, range: 0...0.6, help: "Seconds the forming candle takes to catch up with a new price. 0 jumps straight to it."),
+            .float("pulse", "Pulse", default: 0.25, range: 0...1, help: "Brightens the forming candle in a slow pulse."),
+            .float("pulseSpeed", "Pulse speed", default: 1.2, range: 0.2...4, help: "Pulses per second."),
+            .toggle("priceLine", "Price line", default: true, help: "Dashed line across the chart at the last price, green or red by direction."),
+            .float("lineOpacity", "Line opacity", default: 0.6, range: 0...1, help: "Brightness of the last-price line."),
+            .toggle("label", "Price label", default: true, help: "Last price on the right edge."),
+        ])
+
+    public static let builtIn: [EffectManifest] = [line, glow, grid, live]
 
     public static func manifest(_ id: String) -> EffectManifest? {
         builtIn.first { $0.id == id }

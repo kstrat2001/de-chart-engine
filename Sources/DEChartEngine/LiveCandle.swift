@@ -1,0 +1,110 @@
+import Foundation
+import simd
+
+/// Frame-rate independent easing for the forming candle.
+///
+/// Each frame moves a value a fraction of the way to its target: `1 - exp(-dt / tau)`. Two steps of dt/2
+/// land exactly where one step of dt does, so 60, 120 or 240 Hz look the same. `smoothing` is the time
+/// to cover about 95% of a jump (tau = smoothing / 3).
+enum LiveCandleEasing {
+    static func alpha(dt: Double, smoothing: Double) -> Double {
+        guard smoothing > 1e-4 else { return 1 }
+        guard dt > 0 else { return 0 }
+        return 1 - exp(-dt * 3 / smoothing)
+    }
+
+    /// Moves `current` (open, high, low, close) toward `target`. Settles exactly once every component is
+    /// within `epsilon`, and keeps the wick around the body, so a growing candle never draws a body outside it.
+    static func step(_ current: SIMD4<Double>, toward target: SIMD4<Double>, dt: Double, smoothing: Double,
+                     epsilon: Double) -> (value: SIMD4<Double>, settled: Bool) {
+        let a = alpha(dt: dt, smoothing: smoothing)
+        var next = current + (target - current) * a
+        if all(abs(target - next) .<= SIMD4(repeating: epsilon)) { return (target, true) }
+        next.y = max(next.y, next.x, next.w)
+        next.z = min(next.z, next.x, next.w)
+        return (next, false)
+    }
+}
+
+/// The drawn open/high/low/close of the candles that are still moving: the newest one, and the one before it
+/// while it eases to its final values after a rollover. Everything else is drawn from the uploaded targets.
+struct LiveCandleAnimator {
+    private(set) var displayed: [Int: SIMD4<Double>] = [:]
+    private var lastIndex: Int?
+
+    /// Advances every moving candle by `dt` seconds. Returns the indices that stopped moving (or were dropped),
+    /// which the caller must rewrite from the uploaded targets.
+    mutating func advance(count: Int, target: (Int) -> SIMD4<Double>, dt: Double, smoothing: Double, epsilon: Double) -> [Int] {
+        var retired: [Int] = []
+        guard count > 0 else { return reset() }
+        let newest = count - 1
+        if let last = lastIndex, newest == last + 1 {
+            // A new candle: it grows from its open instead of appearing at its final size.
+            let open = target(newest).x
+            displayed[newest] = SIMD4(repeating: open)
+        } else if lastIndex != newest {
+            // First data, a different symbol, or a jump: show the targets right away.
+            retired = Array(displayed.keys)
+            displayed = [newest: target(newest)]
+        } else if displayed[newest] == nil {
+            displayed[newest] = target(newest)
+        }
+        lastIndex = newest
+
+        for (index, value) in displayed {
+            guard index < count else { displayed[index] = nil; retired.append(index); continue }
+            let (next, settled) = LiveCandleEasing.step(value, toward: target(index), dt: dt, smoothing: smoothing, epsilon: epsilon)
+            displayed[index] = next
+            // The newest candle stays tracked while it forms; older ones retire once they land.
+            if settled && index != newest { displayed[index] = nil; retired.append(index) }
+        }
+        return retired
+    }
+
+    /// Stops animating (effect switched off, or no data). Returns the indices to rewrite.
+    mutating func reset() -> [Int] {
+        defer { displayed = [:]; lastIndex = nil }
+        return Array(displayed.keys)
+    }
+}
+
+/// What the live-price label needs from the render thread: where the last price sits and its direction.
+/// The renderer writes it every frame; the SwiftUI label reads it every frame, so the label follows the easing line.
+public final class ChartLiveState: @unchecked Sendable {
+    public struct Snapshot: Sendable, Equatable {
+        public var isVisible = false
+        /// 0 at the bottom of the chart, 1 at the top.
+        public var yFraction = 0.0
+        public var price = 0.0
+        public var isUp = true
+        /// Decimals that match the price axis labels.
+        public var fractionDigits = 2
+    }
+
+    private let lock = NSLock()
+    private var snapshotValue = Snapshot()
+    private var cachedText = ""
+    private var cachedKey: (Double, Int)?
+
+    public init() {}
+
+    public var snapshot: Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        return snapshotValue
+    }
+
+    func set(_ value: Snapshot) {
+        lock.lock(); defer { lock.unlock() }
+        snapshotValue = value
+    }
+
+    /// The price as text, formatted once per change.
+    public var text: String {
+        lock.lock(); defer { lock.unlock() }
+        let key = (snapshotValue.price, snapshotValue.fractionDigits)
+        if let cachedKey, cachedKey == key { return cachedText }
+        cachedKey = key
+        cachedText = snapshotValue.price.formatted(.number.precision(.fractionLength(snapshotValue.fractionDigits)))
+        return cachedText
+    }
+}

@@ -12,7 +12,11 @@ struct ChartUniforms {
     var wickWidthPx: Float
     /// First visible sample; x values are relative to it so they stay exact in float.
     var xOrigin: Int32
-    var pad: Float
+    /// Index of the forming candle, or -1.
+    var liveIndex: Int32
+    /// How strongly the forming candle brightens, and the pulse phase in radians.
+    var livePulse: Float
+    var livePhase: Float
     var upColor: SIMD4<Float>
     var downColor: SIMD4<Float>
 }

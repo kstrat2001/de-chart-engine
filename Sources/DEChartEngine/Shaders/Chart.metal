@@ -20,7 +20,9 @@ struct ChartUniforms {
     float bodyFraction;
     float wickWidthPx;
     int xOrigin;          // first visible sample; x values are relative to it
-    float pad;
+    int liveIndex;        // the forming candle, or -1
+    float livePulse;      // brightening of the forming candle
+    float livePhase;      // pulse phase, radians
     float4 upColor;
     float4 downColor;
 };
@@ -99,6 +101,10 @@ vertex CandleVertexOut candle_vertex(uint vid [[vertex_id]],
     CandleVertexOut out;
     out.position = toClip(float2(cx - halfW + q.x * 2.0 * halfW, mix(y0, y1, q.y)), u.viewportSize);
     float4 color = (c.w >= c.x) ? u.upColor : u.downColor;
+    if (int(iid) == u.liveIndex) {
+        float k = u.livePulse * (0.5 + 0.5 * sin(u.livePhase));
+        color.rgb = mix(color.rgb, float3(1.0), k * 0.6);
+    }
     out.color = float4(color.rgb * color.a, color.a);
     return out;
 }
