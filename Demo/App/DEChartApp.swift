@@ -8,6 +8,13 @@ struct DEChartApp: App {
     @State private var look = LookModel(launch: AppEnvironment.launch)
     @State private var showcase = Showcase()
 
+    init() {
+        if AppEnvironment.launch.perf {
+            ChartPerfMonitor.shared.isEnabled = true
+            ChartPerfMonitor.shared.logsToConsole = true
+        }
+    }
+
     var body: some Scene {
         WindowGroup("DE Chart") {
             ContentView(model: model, look: look, showcase: showcase)
@@ -27,6 +34,8 @@ struct DEChartApp: App {
                 Toggle("Hide Controls", isOn: $look.cleanCapture)
                     .keyboardShortcut("h", modifiers: [.command, .shift])
                 Toggle("Captions", isOn: $look.showsCaptions)
+                Toggle("Performance HUD", isOn: $look.showsPerfHUD)
+                    .keyboardShortcut("p", modifiers: [.command, .shift])
             }
         }
     }
@@ -45,6 +54,8 @@ struct DEChartApp: App {
 ///     --clean                  hide controls for clean capture
 ///     --captions               show step captions during the showcase
 ///     --snapshot <file.png>    render offscreen once data loads, write a PNG, quit
+///     --perf                   show the performance HUD and log frame timing every two seconds
+///     --front                  float the window above others without taking focus (macOS)
 struct LaunchOptions {
     var source: DataSourceKind = .live
     var series: ChartSeries?
@@ -57,6 +68,8 @@ struct LaunchOptions {
     var panelSection: String?
     var noPanel = false
     var windowSize: CGSize?
+    var perf = false
+    var front = false
 
     init(arguments: [String]) {
         func value(_ flag: String) -> String? {
@@ -85,6 +98,8 @@ struct LaunchOptions {
         }
         captions = arguments.contains("--captions")
         snapshotPath = value("--snapshot")
+        perf = arguments.contains("--perf")
+        front = arguments.contains("--front")
     }
 }
 

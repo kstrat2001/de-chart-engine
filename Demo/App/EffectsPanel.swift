@@ -106,7 +106,11 @@ struct EffectsPanel: View {
             }
             .help(manifest.summary)
             ForEach(manifest.parameters) { parameter in
-                ParameterRow(parameter: parameter, value: binding(manifest.id, parameter))
+                // Equatable rows: when one value changes (a slider drag, the showcase), only that row re-renders.
+                ParameterRow(parameter: parameter,
+                             value: look.effects.value(manifest.id, parameter.key) ?? parameter.defaultValue,
+                             set: setter(manifest.id, parameter))
+                    .equatable()
             }
             .disabled(!enabled)
             .opacity(enabled ? 1 : 0.45)
@@ -115,10 +119,8 @@ struct EffectsPanel: View {
         .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func binding(_ id: String, _ parameter: EffectParameter) -> Binding<EffectValue> {
-        Binding(
-            get: { look.effects.value(id, parameter.key) ?? parameter.defaultValue },
-            set: { look.effects.set($0, id, parameter.key); look.edited() })
+    private func setter(_ id: String, _ parameter: EffectParameter) -> (EffectValue) -> Void {
+        { [look] in look.effects.set($0, id, parameter.key); look.edited() }
     }
 
     private func enabledBinding(_ id: String) -> Binding<Bool> {
@@ -129,9 +131,12 @@ struct EffectsPanel: View {
 }
 
 /// One compact control per parameter kind.
-private struct ParameterRow: View {
+private struct ParameterRow: View, Equatable {
     let parameter: EffectParameter
-    @Binding var value: EffectValue
+    let value: EffectValue
+    let set: (EffectValue) -> Void
+
+    nonisolated static func == (a: Self, b: Self) -> Bool { a.parameter == b.parameter && a.value == b.value }
 
     var body: some View {
         HStack(spacing: 8) {
@@ -167,11 +172,11 @@ private struct ParameterRow: View {
     private var span: Float { (parameter.max ?? 1) - (parameter.min ?? 0) }
 
     private var floatBinding: Binding<Float> {
-        Binding(get: { value.floatValue ?? 0 }, set: { value = .float($0) })
+        Binding(get: { value.floatValue ?? 0 }, set: { set(.float($0)) })
     }
 
     private var boolBinding: Binding<Bool> {
-        Binding(get: { value.boolValue ?? false }, set: { value = .toggle($0) })
+        Binding(get: { value.boolValue ?? false }, set: { set(.toggle($0)) })
     }
 
     private var colorBinding: Binding<Color> {
@@ -183,7 +188,7 @@ private struct ParameterRow: View {
             set: {
                 let r = $0.resolve(in: EnvironmentValues())
                 let alpha = value.colorValue?.w ?? 1
-                value = .color([r.red, r.green, r.blue, alpha])
+                set(.color([r.red, r.green, r.blue, alpha]))
             })
     }
 }

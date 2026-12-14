@@ -14,6 +14,8 @@ final class LookModel {
     /// Hides the toolbar, panel and price labels for clean screen capture.
     var cleanCapture: Bool
     var showsCaptions: Bool
+    /// Frame timing HUD (--perf or Cmd-Shift-P).
+    var showsPerfHUD: Bool
     /// The panel section to scroll to ("top" or an effect id). The showcase sets it as the tour moves between effects.
     var focusSection: String?
     var caption: String?
@@ -28,6 +30,7 @@ final class LookModel {
         showsEffectsPanel = launch.showsEffects
         focusSection = launch.panelSection
         cleanCapture = launch.clean
+        showsPerfHUD = launch.perf
         showsCaptions = launch.captions
     }
 

@@ -82,6 +82,14 @@ import Testing
         #expect(LaunchOptions(arguments: ["--preset", "NEON"]).preset?.name == "Neon")
     }
 
+    @Test func perfFlagsShowTheHUD() {
+        let perf = LaunchOptions(arguments: ["--perf", "--front"])
+        #expect(perf.perf && perf.front)
+        #expect(LookModel(launch: perf).showsPerfHUD)
+        let plain = LaunchOptions(arguments: [])
+        #expect(!plain.perf && !plain.front && !LookModel(launch: plain).showsPerfHUD)
+    }
+
     @Test func cleanCaptureHidesLabels() {
         let clean = LookModel(launch: LaunchOptions(arguments: ["--clean"]))
         #expect(!clean.style.showsPriceLabels && !clean.style.showsTimeLabels)

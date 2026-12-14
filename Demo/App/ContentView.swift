@@ -12,7 +12,7 @@ struct ContentView: View {
     var body: some View {
         VStack(spacing: 0) {
             if !look.cleanCapture {
-                toolbar
+                Toolbar(model: model, look: look, showcase: showcase)
                 Divider()
             }
             HStack(spacing: 0) {
@@ -25,9 +25,8 @@ struct ContentView: View {
                     .opacity(panelVisible ? 1 : 0)
                     .allowsHitTesting(panelVisible)
                     .overlay(alignment: .trailing) { if panelVisible { Rectangle().fill(.white.opacity(0.1)).frame(width: 1) } }
-                ChartView(candles: model.chartCandles, viewport: $look.viewport,
-                          series: look.series, effects: look.effects, style: look.style)
-                    .overlay(alignment: .bottomLeading) { caption }
+                // Its own view, so chart data, effects and viewport changes don't re-evaluate this body.
+                ChartPane(model: model, look: look)
             }
             .animation(.smooth(duration: 0.35), value: panelVisible)
         }
@@ -47,8 +46,45 @@ struct ContentView: View {
     }
 
     static let panelWidth: CGFloat = 300
+}
 
-    private var toolbar: some View {
+/// The chart with its overlays. Reads the fast-changing state (candles, effects, viewport).
+private struct ChartPane: View {
+    @Bindable var model: ChartModel
+    @Bindable var look: LookModel
+
+    var body: some View {
+        ChartView(candles: model.chartCandles, viewport: $look.viewport,
+                  series: look.series, effects: look.effects, style: look.style)
+            .overlay(alignment: .bottomLeading) { caption }
+            .overlay(alignment: .topTrailing) { if look.showsPerfHUD { ChartPerfHUD().padding(.top, 8).padding(.trailing, 64) } }
+    }
+
+    @ViewBuilder
+    private var caption: some View {
+        if look.showsCaptions, let caption = look.caption {
+            Text(caption)
+                .font(.system(size: 22, weight: .semibold, design: .rounded))
+                .foregroundStyle(.white.opacity(0.85))
+                .padding(.horizontal, 16)
+                .padding(.vertical, 10)
+                .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
+                .padding(24)
+                .transition(.opacity)
+                .id(caption)
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Source, symbol, interval and series pickers, last price and showcase button. Its own view so
+/// price ticks re-evaluate only the toolbar.
+private struct Toolbar: View {
+    @Bindable var model: ChartModel
+    @Bindable var look: LookModel
+    let showcase: Showcase
+
+    var body: some View {
         HStack(spacing: 8) {
             Button {
                 look.showsEffectsPanel.toggle()
@@ -115,22 +151,6 @@ struct ContentView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
-
-    @ViewBuilder
-    private var caption: some View {
-        if look.showsCaptions, let caption = look.caption {
-            Text(caption)
-                .font(.system(size: 22, weight: .semibold, design: .rounded))
-                .foregroundStyle(.white.opacity(0.85))
-                .padding(.horizontal, 16)
-                .padding(.vertical, 10)
-                .background(.black.opacity(0.35), in: RoundedRectangle(cornerRadius: 10))
-                .padding(24)
-                .transition(.opacity)
-                .id(caption)
-                .allowsHitTesting(false)
-        }
-    }
 }
 
 #if os(macOS)
@@ -144,8 +164,14 @@ struct WindowSizer: NSViewRepresentable {
         var size: CGSize?
         private var done = false
         override func viewDidMoveToWindow() {
-            guard !done, let size, let window else { return }
+            guard !done, let window else { return }
             done = true
+            if AppEnvironment.launch.front {
+                // Keep the window visible (not occluded) without taking focus, for on-screen frame timing.
+                window.level = .floating
+                window.orderFrontRegardless()
+            }
+            guard let size else { return }
             // After SwiftUI has applied any remembered frame.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
                 window.setContentSize(size)
