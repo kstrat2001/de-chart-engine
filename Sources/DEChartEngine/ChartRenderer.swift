@@ -4,7 +4,7 @@ import MetalKit
 import QuartzCore
 import simd
 
-/// Draws candles, a line series with area fill, and line effects using the Metal 4 command model
+/// Draws a grid, candles, a line series with area fill, and line effects using the Metal 4 command model
 /// (MTL4CommandQueue, command allocators, argument tables, residency sets).
 /// Drives an MTKView, or renders offscreen with `snapshot(width:height:)`.
 ///
@@ -34,6 +34,7 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
         var fill: any MTLRenderPipelineState
         var line: any MTLRenderPipelineState
         var composite: any MTLRenderPipelineState
+        var grid: any MTLRenderPipelineState
     }
 
     private enum Blend { case off, over, max }
@@ -92,7 +93,7 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
             guard allocators.count == Self.framesInFlight else { throw RendererError.setup("command allocators") }
 
             let tableDescriptor = MTL4ArgumentTableDescriptor()
-            tableDescriptor.maxBufferBindCount = 4
+            tableDescriptor.maxBufferBindCount = 5
             argumentTable = try device.makeArgumentTable(descriptor: tableDescriptor)
 
             let residencySet = try device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
@@ -173,7 +174,8 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
             candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
             fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
             line: try make("line", "line_vertex", "line_fragment", .off, .max),
-            composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off))
+            composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
+            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
     }
 
     /// Makes this renderer the view's delegate and configures the view to match.
@@ -244,6 +246,8 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
         var candleCount: Int
         var pointCount: Int
         var pointsOffset: Int
+        var gridCount: Int
+        var gridOffset: Int
         var drawFill: Bool
     }
 
@@ -274,7 +278,8 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
         // One extra point on each side so the line runs off the edges.
         let lineRange = showLine ? max(0, first - 1)..<max(max(0, first - 1), min(resolvedLine.count, Int(hi.rounded(.up)) + 1)) : 0..<0
         let pointsOffset = (Self.headerSize + candleRange.count * MemoryLayout<CandleInstance>.stride + 15) & ~15
-        let needed = pointsOffset + lineRange.count * MemoryLayout<SIMD2<Float>>.stride
+        let gridOffset = (pointsOffset + lineRange.count * MemoryLayout<SIMD2<Float>>.stride + 15) & ~15
+        let needed = gridOffset + GridGeometry.maxLines * MemoryLayout<GridLineInstance>.stride
 
         var buffer = frameBuffers[slot]
         if buffer == nil || buffer!.length < needed {
@@ -324,7 +329,20 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
             points.withUnsafeBytes { (buffer.contents() + pointsOffset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
         }
 
+        // Gridlines come from the same tick computation as ChartView's axis labels.
+        var gridCount = 0
+        if effects.isEnabled("grid"),
+           let axes = GridAxes.make(range: range, candles: candles, lo: lo, hi: hi,
+                                    size: CGSize(width: Double(size.width) / Double(scale), height: Double(size.height) / Double(scale))) {
+            let lines = GridGeometry.lines(axes: axes, effects: effects, sizePx: viewportSize, scale: scale)
+            gridCount = lines.count
+            lines.withUnsafeBytes { raw in
+                if let base = raw.baseAddress { (buffer.contents() + gridOffset).copyMemory(from: base, byteCount: raw.count) }
+            }
+        }
+
         return Frame(buffer: buffer, candleCount: candleRange.count, pointCount: lineRange.count, pointsOffset: pointsOffset,
+                     gridCount: gridCount, gridOffset: gridOffset,
                      drawFill: lineUniforms.fillTopAlpha > 0.001)
     }
 
@@ -334,6 +352,10 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
                              draw: (MTLPrimitiveType, Int, Int) -> Void) {
         guard let frame else { return }
         let hasLine = frame.pointCount >= 2
+        if frame.gridCount > 0 {
+            setPipeline(pipelines.grid)
+            draw(.triangle, 6, frame.gridCount)
+        }
         if hasLine && frame.drawFill {
             setPipeline(pipelines.fill)
             draw(.triangleStrip, frame.pointCount * 2, 1)
@@ -385,6 +407,7 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
                 encoder.setVertexBuffer(frame.buffer, offset: Self.headerSize, index: 1)
                 encoder.setVertexBuffer(frame.buffer, offset: frame.pointsOffset, index: 2)
                 encoder.setVertexBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
+                encoder.setVertexBuffer(frame.buffer, offset: frame.gridOffset, index: 4)
                 encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
             }
             encodeDraws(frame, pipelines: pipelines,
@@ -421,6 +444,7 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
                 argumentTable.setAddress(address + UInt64(Self.headerSize), index: 1)
                 argumentTable.setAddress(address + UInt64(frame.pointsOffset), index: 2)
                 argumentTable.setAddress(address + UInt64(Self.lineUniformsOffset), index: 3)
+                argumentTable.setAddress(address + UInt64(frame.gridOffset), index: 4)
                 encoder.setArgumentTable(argumentTable, stages: [.vertex, .fragment])
             }
             encodeDraws(frame, pipelines: pipelines,

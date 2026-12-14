@@ -103,6 +103,48 @@ import Testing
         #expect(ChartEffects.interpolate(a, b, 1).float("glow", "intensity") == b.float("glow", "intensity"))
     }
 
+    @Test func gridSettingsRoundTripInPresets() throws {
+        var effects = ChartEffects.standard
+        effects.set(.color([0.2, 0.4, 0.6, 1]), "grid", "color")
+        effects.set(.float(0.33), "grid", "opacity")
+        effects.set(.toggle(true), "grid", "dashed")
+        effects.set(.toggle(false), "grid", "vertical")
+        let preset = ChartPreset(name: "Grid", series: .line, effects: effects)
+        let data = try preset.jsonData()
+        let decoded = try ChartPreset(jsonData: data)
+        #expect(decoded == preset)
+        #expect(decoded.effects.float("grid", "opacity") == 0.33)
+        #expect(decoded.effects.bool("grid", "dashed") && !decoded.effects.bool("grid", "vertical"))
+        #expect(String(decoding: data, as: UTF8.self).contains("\"id\" : \"grid\""))
+    }
+
+    @Test func presetsWithoutAGridGetDefaults() throws {
+        let json = #"{"format":"dechart.preset","version":1,"name":"Old","effects":[{"id":"glow","enabled":false,"values":{}}]}"#
+        let preset = try ChartPreset(jsonData: Data(json.utf8))
+        #expect(preset.effects.isEnabled("grid"))
+        #expect(preset.effects.float("grid", "opacity") == EffectLibrary.grid.parameter("opacity")!.defaultValue.floatValue)
+        // Out-of-range values are clamped.
+        let wild = #"{"format":"dechart.preset","version":1,"name":"W","effects":[{"id":"grid","enabled":true,"values":{"opacity":9,"width":0}}]}"#
+        let clamped = try ChartPreset(jsonData: Data(wild.utf8))
+        #expect(clamped.effects.float("grid", "opacity") == 1 && clamped.effects.float("grid", "width") == 0.5)
+    }
+
+    @Test func builtInPresetsStyleTheGrid() {
+        for preset in ChartPreset.builtIn { #expect(preset.effects["grid"] != nil) }
+        #expect(ChartPreset.synthwave.effects.bool("grid", "dashed"))
+        #expect(!ChartPreset.minimal.effects.bool("grid", "vertical"))
+        #expect(ChartPreset.neon.effects.float("grid", "opacity") < ChartPreset.synthwave.effects.float("grid", "opacity"))
+    }
+
+    @Test func gridFadesThroughZeroWhenSwitchedOn() {
+        var off = ChartPreset.neon.effects
+        off.setEnabled(false, "grid")
+        let on = ChartPreset.neon.effects
+        let mid = ChartEffects.interpolate(off, on, 0.5)
+        #expect(mid.isEnabled("grid"))
+        #expect(abs(mid.float("grid", "opacity") - on.float("grid", "opacity") / 2) < 1e-6)
+    }
+
     @Test func seriesEncodesAsNames() throws {
         let data = try JSONEncoder().encode(ChartSeries.candlesAndLine)
         #expect(String(decoding: data, as: UTF8.self) == #"["candles","line"]"#)

@@ -77,9 +77,7 @@ public struct ChartView: View {
                 .onTapGesture(count: 2) {
                     resetToLive()
                 }
-                .overlay(alignment: .trailing) {
-                    if style.showsPriceLabels { priceAxis }
-                }
+                .overlay { axisLabels(size: geo.size) }
         }
     }
 
@@ -96,21 +94,38 @@ public struct ChartView: View {
         viewport = ChartViewport(visibleCount: viewport.visibleCount)
     }
 
+    /// Price labels on the right edge and time labels along the bottom, placed from the same
+    /// ticks the renderer uses for the grid.
     @ViewBuilder
-    private var priceAxis: some View {
-        let (lo, hi) = viewport.visibleRange(candleCount: sampleCount)
-        let line = series.contains(.line) ? (lineValues ?? candles.map(\.close)) : nil
-        if let range = ChartViewport.valueRange(candles: series.contains(.candles) ? candles : [], line: line, lo: lo, hi: hi) {
-            VStack(alignment: .trailing) {
-                Text(range.max, format: .number.precision(.significantDigits(6)))
-                Spacer()
-                Text((range.max + range.min) / 2, format: .number.precision(.significantDigits(6)))
-                Spacer()
-                Text(range.min, format: .number.precision(.significantDigits(6)))
+    private func axisLabels(size: CGSize) -> some View {
+        if let axes = GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size) {
+            let showsTime = style.showsTimeLabels && effects.isEnabled("grid") && axes.time != nil
+            ZStack(alignment: .topLeading) {
+                if style.showsPriceLabels {
+                    ForEach(axes.price.ticks, id: \.value) { tick in
+                        let y = size.height * (1 - axes.yFraction(tick.value))
+                        if y > 8 && y < size.height - (showsTime ? 24 : 8) {
+                            Text(axes.price.label(tick.value))
+                                .frame(width: 90, alignment: .trailing)
+                                .position(x: size.width - 51, y: y - 1)
+                        }
+                    }
+                }
+                if showsTime, let time = axes.time {
+                    ForEach(time.ticks, id: \.date) { tick in
+                        let x = size.width * axes.xFraction(tick.index)
+                        if x > 36 && x < size.width - 60 {
+                            Text(tick.label)
+                                .fontWeight(tick.isMajor ? .semibold : .regular)
+                                .fixedSize()
+                                .position(x: x, y: size.height - 11)
+                        }
+                    }
+                }
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
-            .padding(6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(false)
         }
     }

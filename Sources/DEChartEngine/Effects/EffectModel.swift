@@ -102,14 +102,19 @@ public struct EffectManifest: Sendable, Equatable, Codable, Identifiable {
     /// Whether the effect can be switched off. Base layers such as the line itself can't.
     public var toggleable: Bool
     public var enabledByDefault: Bool
+    /// The parameter that sets how strongly the effect shows (for example a glow's intensity).
+    /// Blending between presets fades it through zero when the effect is switched on or off.
+    public var strengthKey: String?
     public var parameters: [EffectParameter]
 
-    public init(id: String, name: String, summary: String, toggleable: Bool = true, enabledByDefault: Bool = true, parameters: [EffectParameter]) {
+    public init(id: String, name: String, summary: String, toggleable: Bool = true, enabledByDefault: Bool = true,
+                strengthKey: String? = nil, parameters: [EffectParameter]) {
         self.id = id
         self.name = name
         self.summary = summary
         self.toggleable = toggleable
         self.enabledByDefault = enabledByDefault
+        self.strengthKey = strengthKey
         self.parameters = parameters
     }
 

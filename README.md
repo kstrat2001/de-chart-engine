@@ -10,6 +10,7 @@ DEChartEngine has no networking and makes no assumptions about where your data c
 - Line series with round joins and caps, antialiased at any width, with an optional gradient area fill
 - Candles, line, or a line over candles, sharing one viewport
 - Glow effect with falloff, core heat, and an animated pulse
+- Price and time grid at round steps (1, 2 or 5 × 10ⁿ), pixel-aligned, with axis labels from the same ticks
 - Effect parameters described by manifests (name, type, default, range), so UIs can be generated from them
 - Presets saved and loaded as versioned JSON
 - SwiftUI `ChartView` with pan, zoom, follow-latest, and price labels
@@ -79,6 +80,7 @@ Each effect has an `EffectManifest` listing its parameters. `EffectLibrary.built
 |---|---|
 | `line` | `width`, `color`, `fill`, `fillOpacity`, `fillFade` |
 | `glow` | `intensity`, `radius`, `falloff`, `color`, `coreHeat`, `pulseSpeed`, `pulseAmount` |
+| `grid` | `color`, `opacity`, `width`, `majorBoost`, `dashed`, `dashLength`, `horizontal`, `vertical` |
 
 Each parameter is a float with a range, a toggle, or a color, with a default and a help string. Values are clamped to the manifest, and missing values fall back to defaults.
 
@@ -91,6 +93,12 @@ effects.setEnabled(false, "glow")
 // Blend between two looks, for example to animate a transition.
 let halfway = ChartEffects.interpolate(ChartPreset.minimal.effects, ChartPreset.neon.effects, 0.5)
 ```
+
+### Grid
+
+The grid is the `grid` effect, on by default and drawn beneath the series. Horizontal lines sit at round prices and vertical lines at time boundaries that suit the zoom (15 minutes, hourly, daily and so on). Hour, day, or month boundaries are emphasized by `majorBoost`. Both adapt as you pan and zoom. Lines are whole-pixel rectangles, so they stay crisp at any scale.
+
+`ChartView` labels the right edge (prices) and the bottom edge (times) from the same ticks. Turn the labels off with `ChartStyle.showsPriceLabels` and `showsTimeLabels`, and the grid with `effects.setEnabled(false, "grid")`. To place your own labels, use `GridAxes.make(candles:lineValues:series:viewport:size:)`, or the pure functions `GridTicks.priceAxis` and `GridTicks.timeAxis`.
 
 ### Presets
 
@@ -142,6 +150,7 @@ let image: CGImage? = renderer.snapshot(width: 1600, height: 800)
 
 - **View.** `ChartView` hosts an `MTKView` and maps gestures onto `ChartViewport`.
 - **Renderer.** `ChartRenderer` writes the visible candles and line points into a per-frame shared buffer. Candles are one instanced draw call. Prices are uploaded relative to the visible range to preserve float32 precision.
+- **Grid.** One instanced quad per line, drawn first. `GridTicks` computes tick positions on the CPU and they are snapped to whole pixels.
 - **Lines and glow.** Each line segment is a quad around a capsule whose distance field is evaluated in the fragment shader, so joins, caps, antialiasing, and glow come from the same distance. Segments render into a memoryless layer with max blending and are composited in tile memory, so overlapping segments don't double up.
 - **Metal 4.** `MTL4CommandQueue`, command allocators, argument tables, and residency sets, with three frames in flight. Frames are dropped rather than blocking the main thread when the GPU falls behind.
 - **Shaders.** The shaders in `Sources/DEChartEngine/Shaders/` ship as source and are compiled at runtime with Metal Shading Language 4.0, so the package builds without Xcode's optional Metal Toolchain download.

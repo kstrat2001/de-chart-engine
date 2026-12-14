@@ -54,6 +54,8 @@ public struct ChartStyle: Sendable, Equatable {
     public var wickWidth: Float = 1
     /// Shows the price labels on the right edge of `ChartView`.
     public var showsPriceLabels = true
+    /// Shows the time labels along the bottom edge of `ChartView` when the grid is on.
+    public var showsTimeLabels = true
 
     public init() {}
 }

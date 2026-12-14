@@ -104,6 +104,42 @@ fragment float4 candle_fragment(CandleVertexOut in [[stage_in]])
     return in.color;
 }
 
+// MARK: Grid (one quad per line, rectangles aligned to whole pixels)
+
+struct GridInstance {
+    float4 rect;   // x0, y0, x1, y1 in px
+    float4 color;  // premultiplied
+    float4 dash;   // x: period px (0 = solid), y: dash length px, z: 1 if vertical
+};
+
+struct GridOut {
+    float4 position [[position]];
+    float4 color;
+    float2 dash;
+    float along;
+};
+
+vertex GridOut grid_vertex(uint vid [[vertex_id]],
+                           uint iid [[instance_id]],
+                           constant ChartUniforms &u [[buffer(0)]],
+                           const device GridInstance *lines [[buffer(4)]])
+{
+    GridInstance l = lines[iid];
+    float2 p = mix(l.rect.xy, l.rect.zw, quadCorner(vid));
+    GridOut out;
+    out.position = toClip(p, u.viewportSize);
+    out.color = l.color;
+    out.dash = l.dash.xy;
+    out.along = l.dash.z > 0.5 ? p.y - l.rect.y : p.x - l.rect.x;
+    return out;
+}
+
+fragment float4 grid_fragment(GridOut in [[stage_in]])
+{
+    if (in.dash.x > 0.0 && fmod(in.along, in.dash.x) >= in.dash.y) discard_fragment();
+    return in.color;
+}
+
 // MARK: Area fill under the line (triangle strip, two vertices per point)
 
 struct FillOut {

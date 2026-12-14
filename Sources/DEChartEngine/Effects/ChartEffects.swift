@@ -22,6 +22,7 @@ public enum EffectLibrary {
         id: "glow",
         name: "Glow",
         summary: "Soft light around the line.",
+        strengthKey: "intensity",
         parameters: [
             .float("intensity", "Intensity", default: 0.9, range: 0...3, help: "Brightness of the glow."),
             .float("radius", "Radius", default: 10, range: 1...60, help: "Glow size in points."),
@@ -32,7 +33,24 @@ public enum EffectLibrary {
             .float("pulseAmount", "Pulse amount", default: 0, range: 0...1, help: "Strength of the traveling pulse."),
         ])
 
-    public static let builtIn: [EffectManifest] = [line, glow]
+    /// Price and time gridlines drawn under the series.
+    public static let grid = EffectManifest(
+        id: "grid",
+        name: "Grid",
+        summary: "Price and time gridlines under the series.",
+        strengthKey: "opacity",
+        parameters: [
+            .color("color", "Color", default: [0.62, 0.70, 0.82, 1.0], help: "Grid line color."),
+            .float("opacity", "Opacity", default: 0.1, range: 0...1, help: "Brightness of regular lines."),
+            .float("width", "Width", default: 0.5, range: 0.5...4, help: "Line thickness in points, rounded to whole pixels. 0.5 is one pixel on Retina displays."),
+            .float("majorBoost", "Major emphasis", default: 0.5, range: 0...1, help: "Extra brightness for round prices and hour, day or month boundaries."),
+            .toggle("dashed", "Dashed", default: false, help: "Draw dashed lines."),
+            .float("dashLength", "Dash length", default: 4, range: 1...16, help: "Length of each dash and gap in points."),
+            .toggle("horizontal", "Price lines", default: true, help: "Horizontal lines at round prices."),
+            .toggle("vertical", "Time lines", default: true, help: "Vertical lines at hour, day or month boundaries."),
+        ])
+
+    public static let builtIn: [EffectManifest] = [line, glow, grid]
 
     public static func manifest(_ id: String) -> EffectManifest? {
         builtIn.first { $0.id == id }
@@ -100,7 +118,7 @@ public struct ChartEffects: Sendable, Equatable, Codable {
     }
 
     /// Linear blend between two settings, for animating presets. Toggles and enabled flags switch at the midpoint;
-    /// a glow fading in or out is blended through zero intensity so it doesn't pop.
+    /// an effect fading in or out (glow, grid) is blended through zero strength so it doesn't pop.
     public static func interpolate(_ a: ChartEffects, _ b: ChartEffects, _ t: Float) -> ChartEffects {
         let t = min(max(t, 0), 1)
         var result = t < 0.5 ? a : b
@@ -111,7 +129,7 @@ public struct ChartEffects: Sendable, Equatable, Codable {
                 var blended: EffectValue = t < 0.5 ? va : vb
                 switch (va, vb) {
                 case (.float(var x), .float(var y)):
-                    if parameter.key == "intensity" && manifest.toggleable {
+                    if manifest.toggleable && parameter.key == manifest.strengthKey {
                         if !aOn { x = 0 }
                         if !bOn { y = 0 }
                     }
