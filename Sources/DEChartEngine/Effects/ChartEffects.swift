@@ -1,0 +1,130 @@
+import Foundation
+import simd
+
+/// The engine's built-in effect manifests.
+public enum EffectLibrary {
+    /// The line series itself: width, color and area fill.
+    public static let line = EffectManifest(
+        id: "line",
+        name: "Line",
+        summary: "Line series appearance and area fill.",
+        toggleable: false,
+        parameters: [
+            .float("width", "Width", default: 2, range: 0.5...12, help: "Line thickness in points."),
+            .color("color", "Color", default: [0.35, 0.85, 1.0, 1.0], help: "Line color."),
+            .toggle("fill", "Area fill", default: true, help: "Gradient fill under the line."),
+            .float("fillOpacity", "Fill opacity", default: 0.3, range: 0...1, help: "Fill opacity right under the line."),
+            .float("fillFade", "Fill fade", default: 1, range: 0...1, help: "How much the fill fades toward the bottom."),
+        ])
+
+    /// A soft glow around the line, evaluated from the line's distance field in the same pass.
+    public static let glow = EffectManifest(
+        id: "glow",
+        name: "Glow",
+        summary: "Soft light around the line.",
+        parameters: [
+            .float("intensity", "Intensity", default: 0.9, range: 0...3, help: "Brightness of the glow."),
+            .float("radius", "Radius", default: 10, range: 1...60, help: "Glow size in points."),
+            .float("falloff", "Falloff", default: 1.4, range: 0.5...4, help: "Higher values give a tighter edge; lower values a wide haze."),
+            .color("color", "Color", default: [0.30, 0.75, 1.0, 1.0], help: "Glow color."),
+            .float("coreHeat", "Core heat", default: 0.35, range: 0...1, help: "Pushes the line's core toward white."),
+            .float("pulseSpeed", "Pulse speed", default: 0, range: 0...3, help: "Waves per second traveling along the line."),
+            .float("pulseAmount", "Pulse amount", default: 0, range: 0...1, help: "Strength of the traveling pulse."),
+        ])
+
+    public static let builtIn: [EffectManifest] = [line, glow]
+
+    public static func manifest(_ id: String) -> EffectManifest? {
+        builtIn.first { $0.id == id }
+    }
+}
+
+/// Effect settings for a chart: one `EffectState` per manifest, in manifest order.
+/// Values are always sanitized against the manifests, so out-of-range or unknown input is safe.
+public struct ChartEffects: Sendable, Equatable, Codable {
+    public private(set) var states: [EffectState]
+
+    public static let standard = ChartEffects(states: [])
+
+    /// Builds settings from `states`, filling missing effects and values with defaults and clamping the rest.
+    public init(states: [EffectState], manifests: [EffectManifest] = EffectLibrary.builtIn) {
+        self.states = manifests.map { manifest in
+            let given = states.first { $0.id == manifest.id }
+            var state = EffectState(manifest: manifest)
+            if let given {
+                state.enabled = manifest.toggleable ? given.enabled : true
+                for parameter in manifest.parameters {
+                    state.values[parameter.key] = parameter.sanitized(given.values[parameter.key])
+                }
+            }
+            return state
+        }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        self.init(states: try [EffectState](from: decoder))
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        try states.encode(to: encoder)
+    }
+
+    public subscript(id: String) -> EffectState? {
+        states.first { $0.id == id }
+    }
+
+    public func isEnabled(_ id: String) -> Bool {
+        self[id]?.enabled ?? false
+    }
+
+    public mutating func setEnabled(_ enabled: Bool, _ id: String) {
+        guard let i = states.firstIndex(where: { $0.id == id }),
+              EffectLibrary.manifest(id)?.toggleable ?? true else { return }
+        states[i].enabled = enabled
+    }
+
+    public func value(_ id: String, _ key: String) -> EffectValue? {
+        guard let parameter = EffectLibrary.manifest(id)?.parameter(key) else { return self[id]?.values[key] }
+        return parameter.sanitized(self[id]?.values[key])
+    }
+
+    public func float(_ id: String, _ key: String) -> Float { value(id, key)?.floatValue ?? 0 }
+    public func bool(_ id: String, _ key: String) -> Bool { value(id, key)?.boolValue ?? false }
+    public func color(_ id: String, _ key: String) -> SIMD4<Float> { value(id, key)?.colorValue ?? SIMD4(1, 1, 1, 1) }
+
+    /// Sets a value, clamped to the manifest. Unknown effects or keys are ignored.
+    public mutating func set(_ value: EffectValue, _ id: String, _ key: String) {
+        guard let i = states.firstIndex(where: { $0.id == id }),
+              let parameter = EffectLibrary.manifest(id)?.parameter(key) else { return }
+        states[i].values[key] = parameter.sanitized(value)
+    }
+
+    /// Linear blend between two settings, for animating presets. Toggles and enabled flags switch at the midpoint;
+    /// a glow fading in or out is blended through zero intensity so it doesn't pop.
+    public static func interpolate(_ a: ChartEffects, _ b: ChartEffects, _ t: Float) -> ChartEffects {
+        let t = min(max(t, 0), 1)
+        var result = t < 0.5 ? a : b
+        for manifest in EffectLibrary.builtIn {
+            let aOn = a.isEnabled(manifest.id), bOn = b.isEnabled(manifest.id)
+            for parameter in manifest.parameters {
+                guard let va = a.value(manifest.id, parameter.key), let vb = b.value(manifest.id, parameter.key) else { continue }
+                var blended: EffectValue = t < 0.5 ? va : vb
+                switch (va, vb) {
+                case (.float(var x), .float(var y)):
+                    if parameter.key == "intensity" && manifest.toggleable {
+                        if !aOn { x = 0 }
+                        if !bOn { y = 0 }
+                    }
+                    blended = .float(x + (y - x) * t)
+                case (.color(let x), .color(let y)):
+                    blended = .color(simd_mix(x, y, SIMD4(repeating: t)))
+                default:
+                    break
+                }
+                result.set(blended, manifest.id, parameter.key)
+            }
+            if manifest.toggleable { result.setEnabled(aOn || bOn, manifest.id) }
+        }
+        return result
+    }
+}

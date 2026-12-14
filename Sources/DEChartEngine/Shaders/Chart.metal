@@ -1,0 +1,222 @@
+#include <metal_stdlib>
+using namespace metal;
+
+#if __METAL_VERSION__ < 400 && !defined(DECHART_ALLOW_MSL3)
+#error "DEChartEngine targets Metal Shading Language 4.0 or newer"
+#endif
+
+// Layouts must match ChartUniforms / CandleInstance / LineUniforms in RenderTypes.swift.
+// All positions are in drawable pixels with the origin at the bottom left.
+
+struct ChartUniforms {
+    float2 viewportSize;
+    float xLo;
+    float xHi;
+    float yLo;
+    float yHi;
+    float bodyFraction;
+    float wickWidthPx;
+    float4 upColor;
+    float4 downColor;
+};
+
+struct CandleInstance {
+    float index;
+    float open;
+    float high;
+    float low;
+    float close;
+};
+
+struct LineUniforms {
+    float4 lineColor;     // straight alpha
+    float4 glowColor;     // straight alpha
+    float4 fillColor;     // straight alpha
+    float2 viewportSize;
+    float halfWidth;      // px
+    float aa;             // antialiasing width, px
+    float glowRadius;     // px
+    float glowIntensity;  // 0 disables glow
+    float glowFalloff;    // exponent of the falloff curve
+    float coreHeat;       // pushes the line core toward white under glow
+    float fillTopAlpha;
+    float fillBottomAlpha;
+    float time;           // seconds
+    float pulseSpeed;     // waves per second
+    float pulseAmount;
+    float extent;         // half-size of each segment quad, px
+};
+
+static inline float4 toClip(float2 px, float2 size) {
+    return float4(px / size * 2.0 - 1.0, 0.0, 1.0);
+}
+
+static inline float2 quadCorner(uint vid) {
+    uint c = vid % 6;
+    return float2((c == 1 || c == 3 || c == 4) ? 1.0 : 0.0,
+                  (c == 2 || c == 4 || c == 5) ? 1.0 : 0.0);
+}
+
+// MARK: Candles (12 vertices per instance: wick quad then body quad)
+
+struct CandleVertexOut {
+    float4 position [[position]];
+    float4 color;
+};
+
+vertex CandleVertexOut candle_vertex(uint vid [[vertex_id]],
+                                     uint iid [[instance_id]],
+                                     constant ChartUniforms &u [[buffer(0)]],
+                                     const device CandleInstance *candles [[buffer(1)]])
+{
+    CandleInstance c = candles[iid];
+    uint part = vid / 6;
+    float2 q = quadCorner(vid);
+
+    float pxPerCandle = u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
+    float pxPerPrice = u.viewportSize.y / max(u.yHi - u.yLo, 1e-9);
+    float cx = (c.index + 0.5 - u.xLo) * pxPerCandle;
+
+    float halfW;
+    float p0;
+    float p1;
+    if (part == 0) {
+        halfW = u.wickWidthPx * 0.5;
+        p0 = c.low;
+        p1 = c.high;
+    } else {
+        halfW = max(0.5, pxPerCandle * u.bodyFraction * 0.5);
+        p0 = min(c.open, c.close);
+        p1 = max(c.open, c.close);
+    }
+    float y0 = (p0 - u.yLo) * pxPerPrice;
+    float y1 = max((p1 - u.yLo) * pxPerPrice, y0 + 1.0); // doji stays visible
+
+    CandleVertexOut out;
+    out.position = toClip(float2(cx - halfW + q.x * 2.0 * halfW, mix(y0, y1, q.y)), u.viewportSize);
+    float4 color = (c.close >= c.open) ? u.upColor : u.downColor;
+    out.color = float4(color.rgb * color.a, color.a);
+    return out;
+}
+
+fragment float4 candle_fragment(CandleVertexOut in [[stage_in]])
+{
+    return in.color;
+}
+
+// MARK: Area fill under the line (triangle strip, two vertices per point)
+
+struct FillOut {
+    float4 position [[position]];
+    float t;
+};
+
+vertex FillOut fill_vertex(uint vid [[vertex_id]],
+                           const device float2 *points [[buffer(2)]],
+                           constant LineUniforms &lu [[buffer(3)]])
+{
+    float2 p = points[vid / 2];
+    bool top = (vid % 2) == 0;
+    FillOut out;
+    out.position = toClip(top ? p : float2(p.x, 0.0), lu.viewportSize);
+    out.t = top ? 1.0 : 0.0;
+    return out;
+}
+
+fragment float4 fill_fragment(FillOut in [[stage_in]], constant LineUniforms &lu [[buffer(3)]])
+{
+    float a = mix(lu.fillBottomAlpha, lu.fillTopAlpha, in.t) * lu.fillColor.a;
+    return float4(lu.fillColor.rgb * a, a);
+}
+
+// MARK: Line + glow
+//
+// Each segment is a quad around a capsule; the fragment shader evaluates the distance to the
+// segment (an SDF), so joins and caps are round and edges are antialiased at any width.
+// Output goes to a layer attachment with MAX blending. Because the color is a non-increasing
+// function of distance, max over overlapping segments equals the color at the distance to the
+// whole polyline: no seams or hot spots at joins.
+
+struct LineOut {
+    float4 position [[position]];
+    float2 px;
+    float2 a [[flat]];
+    float2 b [[flat]];
+};
+
+vertex LineOut line_vertex(uint vid [[vertex_id]],
+                           uint iid [[instance_id]],
+                           const device float2 *points [[buffer(2)]],
+                           constant LineUniforms &lu [[buffer(3)]])
+{
+    float2 a = points[iid];
+    float2 b = points[iid + 1];
+    float2 d = b - a;
+    float len = length(d);
+    float2 dir = len > 1e-4 ? d / len : float2(1.0, 0.0);
+    float2 nrm = float2(-dir.y, dir.x);
+    float2 q = quadCorner(vid);
+    float e = lu.extent;
+    float2 p = a + dir * mix(-e, len + e, q.x) + nrm * mix(-e, e, q.y);
+
+    LineOut out;
+    out.position = toClip(p, lu.viewportSize);
+    out.px = p;
+    out.a = a;
+    out.b = b;
+    return out;
+}
+
+static inline float segmentDistance(float2 p, float2 a, float2 b) {
+    float2 pa = p - a;
+    float2 ba = b - a;
+    float h = clamp(dot(pa, ba) / max(dot(ba, ba), 1e-6), 0.0, 1.0);
+    return length(pa - ba * h);
+}
+
+struct LayerOut {
+    float4 layer [[color(1)]];
+};
+
+fragment LayerOut line_fragment(LineOut in [[stage_in]], constant LineUniforms &lu [[buffer(3)]])
+{
+    float d = segmentDistance(in.px, in.a, in.b);
+    float core = 1.0 - smoothstep(lu.halfWidth - lu.aa * 0.5, lu.halfWidth + lu.aa * 0.5, d);
+
+    float glow = 0.0;
+    if (lu.glowIntensity > 0.0) {
+        float wave = sin(lu.time * lu.pulseSpeed * 6.2831853 - in.px.x * 0.006);
+        float pulse = max(0.0, 1.0 + lu.pulseAmount * wave);
+        float x = max(d - lu.halfWidth, 0.0) / max(lu.glowRadius, 1e-3);
+        glow = lu.glowIntensity * pulse * exp(-pow(x, lu.glowFalloff));
+    }
+
+    float heat = saturate(lu.coreHeat * min(lu.glowIntensity, 1.0));
+    float3 coreColor = mix(lu.lineColor.rgb, float3(1.0), heat);
+    float coreA = core * lu.lineColor.a;
+
+    LayerOut out;
+    // Glow is additive light (rgb only); alpha carries core coverage. Both terms only fall with distance.
+    out.layer = float4(coreColor * coreA + lu.glowColor.rgb * (lu.glowColor.a * glow), coreA);
+    return out;
+}
+
+// MARK: Composite the line layer over the frame (programmable blending reads the layer in tile memory)
+
+struct CompositeOut {
+    float4 position [[position]];
+};
+
+vertex CompositeOut composite_vertex(uint vid [[vertex_id]])
+{
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    CompositeOut out;
+    out.position = float4(uv * 2.0 - 1.0, 0.0, 1.0);
+    return out;
+}
+
+fragment float4 composite_fragment(CompositeOut in [[stage_in]], float4 layer [[color(1)]])
+{
+    // Blend state: dst = src + dst * (1 - src.a). Glow adds light; the opaque core covers.
+    return layer;
+}
