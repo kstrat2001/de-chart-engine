@@ -21,6 +21,8 @@ targets:
     dependencies:
       - package: DEChartEngine
       - package: DEMarketData
+    scheme:
+      testTargets: [DEChartTests]
     settings:
       base:
         PRODUCT_NAME: DEChart
@@ -39,3 +41,18 @@ targets:
         CODE_SIGN_IDENTITY: "-"
         ENABLE_APP_SANDBOX: NO
         ENABLE_HARDENED_RUNTIME: NO
+  DEChartTests:
+    type: bundle.unit-test
+    supportedDestinations: [macOS]
+    sources:
+      - path: Tests
+    dependencies:
+      - target: DEChart
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.darklyenergized.dechart.tests
+        CODE_SIGN_STYLE: Automatic
+        CODE_SIGN_IDENTITY: "-"
+        TEST_HOST: "$(BUILT_PRODUCTS_DIR)/DEChart.app/Contents/MacOS/DEChart"
+        BUNDLE_LOADER: "$(TEST_HOST)"

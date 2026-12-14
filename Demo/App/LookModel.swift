@@ -14,6 +14,8 @@ final class LookModel {
     /// Hides the toolbar, panel and price labels for clean screen capture.
     var cleanCapture: Bool
     var showsCaptions: Bool
+    /// The panel section to scroll to ("top" or an effect id). The showcase sets it as the tour moves between effects.
+    var focusSection: String?
     var caption: String?
     /// Presets loaded from files during this session.
     var customPresets: [ChartPreset] = []
@@ -24,6 +26,7 @@ final class LookModel {
         effects = preset.effects
         presetName = preset.name
         showsEffectsPanel = launch.showsEffects
+        focusSection = launch.panelSection
         cleanCapture = launch.clean
         showsCaptions = launch.captions
     }

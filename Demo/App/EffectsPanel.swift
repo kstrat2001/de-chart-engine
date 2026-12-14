@@ -2,63 +2,38 @@ import DEChartEngine
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Controls generated from the engine's effect manifests, plus preset load/save.
+/// Side panel with controls generated from the engine's effect manifests, plus preset and series pickers.
+/// Scrolls so every effect is reachable; `LookModel.focusSection` scrolls to a section.
 struct EffectsPanel: View {
     @Bindable var look: LookModel
     @State private var exporting = false
     @State private var importing = false
     @State private var error: String?
 
-    var body: some View {
-        Form {
-            Section {
-                HStack {
-                    Menu(look.presetName ?? "Custom") {
-                        ForEach(look.allPresets) { preset in
-                            Button(preset.name) { look.apply(preset) }
-                        }
-                    }
-                    .help("Apply a preset")
-                    Spacer()
-                    Button { importing = true } label: { Image(systemName: "square.and.arrow.down") }
-                        .buttonStyle(.borderless)
-                        .help("Load a preset (.json)")
-                    Button { exporting = true } label: { Image(systemName: "square.and.arrow.up") }
-                        .buttonStyle(.borderless)
-                        .help("Save the current look as a preset (.json)")
-                    Button { look.apply(.classic) } label: { Image(systemName: "arrow.counterclockwise") }
-                        .buttonStyle(.borderless)
-                        .help("Reset to defaults")
-                }
-                if let error {
-                    Text(error).font(.caption).foregroundStyle(.red)
-                }
-            } header: {
-                Text("Preset")
-            }
+    static let topID = "top"
 
-            ForEach(EffectLibrary.builtIn) { manifest in
-                Section {
-                    ForEach(manifest.parameters) { parameter in
-                        ParameterRow(parameter: parameter, value: binding(manifest.id, parameter))
-                            .disabled(!look.effects.isEnabled(manifest.id))
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: 14) {
+                    header.id(Self.topID)
+                    ForEach(EffectLibrary.builtIn) { manifest in
+                        section(manifest).id(manifest.id)
                     }
-                } header: {
-                    HStack {
-                        Text(manifest.name)
-                        Spacer()
-                        if manifest.toggleable {
-                            Toggle("", isOn: enabledBinding(manifest.id))
-                                .toggleStyle(.switch)
-                                .controlSize(.mini)
-                                .labelsHidden()
-                        }
-                    }
-                    .help(manifest.summary)
                 }
+                .padding(14)
+            }
+            .onChange(of: look.focusSection) { _, id in
+                guard let id else { return }
+                withAnimation(.smooth(duration: 0.7)) { proxy.scrollTo(id, anchor: .top) }
+            }
+            .task {
+                // Honors --panel-section once the panel has been laid out.
+                try? await Task.sleep(for: .milliseconds(400))
+                if let id = look.focusSection { proxy.scrollTo(id, anchor: .top) }
             }
         }
-        .formStyle(.grouped)
+        .background(Color(red: 0.085, green: 0.095, blue: 0.115))
         .fileExporter(isPresented: $exporting,
                       document: PresetDocument(preset: look.currentPreset(named: look.presetName ?? "Custom")),
                       contentType: .json,
@@ -78,6 +53,68 @@ struct EffectsPanel: View {
         }
     }
 
+    // MARK: Header: preset and series
+
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Menu(look.presetName ?? "Custom") {
+                    ForEach(look.allPresets) { preset in
+                        Button(preset.name) { look.apply(preset) }
+                    }
+                }
+                .help("Apply a preset")
+                Spacer()
+                Button { importing = true } label: { Image(systemName: "square.and.arrow.down") }
+                    .help("Load a preset (.json)")
+                Button { exporting = true } label: { Image(systemName: "square.and.arrow.up") }
+                    .help("Save the current look as a preset (.json)")
+                Button { look.apply(.classic) } label: { Image(systemName: "arrow.counterclockwise") }
+                    .help("Reset to defaults")
+            }
+            .buttonStyle(.borderless)
+
+            Picker("Series", selection: $look.series) {
+                Text("Candles").tag(ChartSeries.candles)
+                Text("Line").tag(ChartSeries.line)
+                Text("Both").tag(ChartSeries.candlesAndLine)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .help("Candles, line, or a line over candles")
+
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red)
+            }
+        }
+    }
+
+    // MARK: Effect sections
+
+    private func section(_ manifest: EffectManifest) -> some View {
+        let enabled = look.effects.isEnabled(manifest.id)
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack {
+                Text(manifest.name).font(.subheadline.weight(.semibold))
+                Spacer()
+                if manifest.toggleable {
+                    Toggle("", isOn: enabledBinding(manifest.id))
+                        .toggleStyle(.switch)
+                        .controlSize(.mini)
+                        .labelsHidden()
+                }
+            }
+            .help(manifest.summary)
+            ForEach(manifest.parameters) { parameter in
+                ParameterRow(parameter: parameter, value: binding(manifest.id, parameter))
+            }
+            .disabled(!enabled)
+            .opacity(enabled ? 1 : 0.45)
+        }
+        .padding(10)
+        .background(.white.opacity(0.04), in: RoundedRectangle(cornerRadius: 10))
+    }
+
     private func binding(_ id: String, _ parameter: EffectParameter) -> Binding<EffectValue> {
         Binding(
             get: { look.effects.value(id, parameter.key) ?? parameter.defaultValue },
@@ -91,33 +128,43 @@ struct EffectsPanel: View {
     }
 }
 
-/// One control per parameter kind.
+/// One compact control per parameter kind.
 private struct ParameterRow: View {
     let parameter: EffectParameter
     @Binding var value: EffectValue
 
     var body: some View {
-        Group {
+        HStack(spacing: 8) {
+            Text(parameter.name)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(width: 96, alignment: .leading)
             switch parameter.kind {
             case .float:
-                LabeledContent {
-                    HStack {
-                        Slider(value: floatBinding, in: (parameter.min ?? 0)...(parameter.max ?? 1))
-                        Text(floatBinding.wrappedValue, format: .number.precision(.fractionLength(2)))
-                            .font(.caption.monospacedDigit())
-                            .frame(width: 36, alignment: .trailing)
-                    }
-                } label: {
-                    Text(parameter.name)
-                }
+                Slider(value: floatBinding, in: (parameter.min ?? 0)...(parameter.max ?? 1))
+                    .controlSize(.small)
+                Text(floatBinding.wrappedValue, format: .number.precision(.fractionLength(span >= 10 ? 1 : 2)))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .frame(width: 36, alignment: .trailing)
             case .toggle:
-                Toggle(parameter.name, isOn: boolBinding)
+                Spacer(minLength: 0)
+                Toggle("", isOn: boolBinding)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .labelsHidden()
             case .color:
-                ColorPicker(parameter.name, selection: colorBinding, supportsOpacity: true)
+                Spacer(minLength: 0)
+                ColorPicker("", selection: colorBinding, supportsOpacity: false)
+                    .labelsHidden()
             }
         }
+        .frame(minHeight: 22)
         .help(parameter.help)
     }
+
+    private var span: Float { (parameter.max ?? 1) - (parameter.min ?? 0) }
 
     private var floatBinding: Binding<Float> {
         Binding(get: { value.floatValue ?? 0 }, set: { value = .float($0) })
@@ -131,11 +178,12 @@ private struct ParameterRow: View {
         Binding(
             get: {
                 let c = value.colorValue ?? [1, 1, 1, 1]
-                return Color(.sRGB, red: Double(c.x), green: Double(c.y), blue: Double(c.z), opacity: Double(c.w))
+                return Color(.sRGB, red: Double(c.x), green: Double(c.y), blue: Double(c.z), opacity: 1)
             },
             set: {
                 let r = $0.resolve(in: EnvironmentValues())
-                value = .color([r.red, r.green, r.blue, r.opacity])
+                let alpha = value.colorValue?.w ?? 1
+                value = .color([r.red, r.green, r.blue, alpha])
             })
     }
 }

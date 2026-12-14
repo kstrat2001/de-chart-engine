@@ -16,12 +16,23 @@ final class Showcase {
         var series: ChartSeries
         var look: ChartEffects
         var visibleCount: Double
+        /// Panel section to scroll to while this step plays.
+        var section: String?
+        /// Built-in preset the step shows, for the panel's preset menu.
+        var preset: String?
         /// Extra animation on top of the step's look; `p` runs 0...1 over the step.
         var animate: ((inout ChartEffects, Double) -> Void)?
     }
 
     /// Seconds spent blending into each step's look and zoom.
     static let transition = 1.6
+    /// Seconds into the tour before the effects panel slides open.
+    static let panelDelay = 3.5
+
+    /// The tour opens the panel unless it's already open, controls are hidden, or --no-panel was given.
+    static func shouldOpenPanel(look: LookModel) -> Bool {
+        !look.showsEffectsPanel && !look.cleanCapture && !AppEnvironment.launch.noPanel
+    }
 
     static let steps: [Step] = {
         func with(_ preset: ChartPreset, _ edits: (inout ChartEffects) -> Void = { _ in }) -> ChartEffects {
@@ -33,46 +44,46 @@ final class Showcase {
         func wave(_ p: Double, cycles: Double = 1) -> Float { Float(0.5 - 0.5 * cos(p * cycles * 2 * .pi)) }
 
         return [
-            Step(caption: "Metal 4 candlesticks", duration: 6, series: .candles, look: bare, visibleCount: 140),
+            Step(caption: "Metal 4 candlesticks", duration: 6, series: .candles, look: bare, visibleCount: 140, section: "top"),
             Step(caption: "Zoom", duration: 5, series: .candles, look: bare, visibleCount: 60),
-            Step(caption: "Price and time grid", duration: 6, series: .candles, look: ChartPreset.classic.effects, visibleCount: 100),
-            Step(caption: "Grid style", duration: 7, series: .candles, look: ChartPreset.classic.effects, visibleCount: 90) { e, p in
+            Step(caption: "Price and time grid", duration: 6, series: .candles, look: ChartPreset.classic.effects, visibleCount: 100, section: "grid"),
+            Step(caption: "Grid style", duration: 7, series: .candles, look: ChartPreset.classic.effects, visibleCount: 90, section: "grid") { e, p in
                 e.set(.float(0.08 + 0.22 * wave(p)), "grid", "opacity")
                 e.set(.float(0.5 + 0.5 * wave(p)), "grid", "majorBoost")
                 e.set(.color([0.62 - 0.3 * wave(p), 0.70 + 0.1 * wave(p), 0.82, 1]), "grid", "color")
                 e.set(.toggle(p > 0.55), "grid", "dashed")
             },
             Step(caption: "Line over candles", duration: 5, series: .candlesAndLine,
-                 look: with(.classic) { $0.setEnabled(false, "glow"); $0.set(.toggle(false), "line", "fill") }, visibleCount: 100),
-            Step(caption: "Antialiased line", duration: 4, series: .line, look: ChartPreset.minimal.effects, visibleCount: 160),
+                 look: with(.classic) { $0.setEnabled(false, "glow"); $0.set(.toggle(false), "line", "fill") }, visibleCount: 100, section: "line"),
+            Step(caption: "Antialiased line", duration: 4, series: .line, look: ChartPreset.minimal.effects, visibleCount: 160, section: "line"),
             Step(caption: "Area fill", duration: 5, series: .line,
-                 look: with(.minimal) { $0.set(.float(0.45), "line", "fillOpacity") }, visibleCount: 160) { e, p in
+                 look: with(.minimal) { $0.set(.float(0.45), "line", "fillOpacity") }, visibleCount: 160, section: "line") { e, p in
                 e.set(.float(0.2 + 0.8 * wave(p)), "line", "fillFade")
             },
-            Step(caption: "Glow", duration: 5, series: .line, look: ChartPreset.neon.effects, visibleCount: 160),
-            Step(caption: "Glow radius", duration: 6, series: .line, look: ChartPreset.neon.effects, visibleCount: 150) { e, p in
+            Step(caption: "Glow", duration: 5, series: .line, look: ChartPreset.neon.effects, visibleCount: 160, section: "glow"),
+            Step(caption: "Glow radius", duration: 6, series: .line, look: ChartPreset.neon.effects, visibleCount: 150, section: "glow") { e, p in
                 e.set(.float(8 + 40 * wave(p)), "glow", "radius")
             },
-            Step(caption: "Falloff", duration: 5, series: .line, look: ChartPreset.neon.effects, visibleCount: 150) { e, p in
+            Step(caption: "Falloff", duration: 5, series: .line, look: ChartPreset.neon.effects, visibleCount: 150, section: "glow") { e, p in
                 e.set(.float(3.5 - 2.9 * wave(p)), "glow", "falloff")
             },
-            Step(caption: "Line width", duration: 5, series: .line, look: ChartPreset.neon.effects, visibleCount: 140) { e, p in
+            Step(caption: "Line width", duration: 5, series: .line, look: ChartPreset.neon.effects, visibleCount: 140, section: "line") { e, p in
                 e.set(.float(1 + 7 * wave(p)), "line", "width")
             },
-            Step(caption: "Pulse", duration: 6, series: .line, look: ChartPreset.ember.effects, visibleCount: 140) { e, p in
+            Step(caption: "Pulse", duration: 6, series: .line, look: ChartPreset.ember.effects, visibleCount: 140, section: "glow") { e, p in
                 e.set(.float(0.3 + 1.5 * Float(p)), "glow", "pulseSpeed")
             },
-            Step(caption: "Color", duration: 6, series: .line, look: ChartPreset.ember.effects, visibleCount: 140) { e, p in
+            Step(caption: "Color", duration: 6, series: .line, look: ChartPreset.ember.effects, visibleCount: 140, section: "glow") { e, p in
                 let t = wave(p)
                 e.set(.color([1 - 0.8 * t, 0.4 + 0.5 * t, 0.2 + 0.8 * t, 1]), "glow", "color")
                 e.set(.color([1, 0.7 + 0.3 * t, 0.3 + 0.7 * t, 1]), "line", "color")
             },
-            Step(caption: "Glow over candles", duration: 7, series: .candlesAndLine, look: ChartPreset.synthwave.effects, visibleCount: 120),
-            Step(caption: "Presets: Neon", duration: 4, series: .line, look: ChartPreset.neon.effects, visibleCount: 200),
-            Step(caption: "Presets: Ember", duration: 4, series: .line, look: ChartPreset.ember.effects, visibleCount: 200),
-            Step(caption: "Presets: Synthwave", duration: 4, series: .candlesAndLine, look: ChartPreset.synthwave.effects, visibleCount: 200),
+            Step(caption: "Glow over candles", duration: 7, series: .candlesAndLine, look: ChartPreset.synthwave.effects, visibleCount: 120, section: "glow"),
+            Step(caption: "Presets: Neon", duration: 4, series: .line, look: ChartPreset.neon.effects, visibleCount: 200, section: "top", preset: "Neon"),
+            Step(caption: "Presets: Ember", duration: 4, series: .line, look: ChartPreset.ember.effects, visibleCount: 200, section: "top", preset: "Ember"),
+            Step(caption: "Presets: Synthwave", duration: 4, series: .candlesAndLine, look: ChartPreset.synthwave.effects, visibleCount: 200, section: "top", preset: "Synthwave"),
             Step(caption: "Zoom out", duration: 6, series: .line, look: ChartPreset.neon.effects, visibleCount: 420),
-            Step(caption: "DEChartEngine", duration: 5, series: .candlesAndLine, look: ChartPreset.neon.effects, visibleCount: 140),
+            Step(caption: "DEChartEngine", duration: 5, series: .candlesAndLine, look: ChartPreset.neon.effects, visibleCount: 140, section: "top"),
         ]
     }()
 
@@ -94,10 +105,16 @@ final class Showcase {
             try? await Task.sleep(for: .seconds(1))
             let clock = ContinuousClock()
             let start = clock.now
+            var openedPanel = !Self.shouldOpenPanel(look: look)
             while !Task.isCancelled {
                 let elapsed = (clock.now - start) / .seconds(1)
+                // Let viewers see the chart alone first, then the panel sliding in.
+                if !openedPanel && elapsed > Self.panelDelay {
+                    look.showsEffectsPanel = true
+                    openedPanel = true
+                }
                 Self.apply(at: elapsed.truncatingRemainder(dividingBy: Self.totalDuration), to: look)
-                try? await Task.sleep(for: .milliseconds(8))
+                try? await Task.sleep(for: .milliseconds(16))
             }
             _ = self
         }
@@ -133,7 +150,10 @@ final class Showcase {
         let count = previous.visibleCount + (step.visibleCount - previous.visibleCount) * blend
         look.viewport = ChartViewport(visibleCount: count)
         if look.caption != step.caption { look.caption = step.caption }
-        look.presetName = nil
+        let section = step.section ?? previous.section
+        if look.focusSection != section { look.focusSection = section }
+        let name = blend > 0.5 ? step.preset : previous.preset
+        if look.presetName != name { look.presetName = name }
     }
 
     private static func smoothstep(_ x: Double) -> Double { x * x * (3 - 2 * x) }

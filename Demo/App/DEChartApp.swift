@@ -20,6 +20,10 @@ struct DEChartApp: App {
                     showcase.toggle(model: model, look: look)
                 }
                 .keyboardShortcut("r")
+                Button(look.showsEffectsPanel ? "Hide Effects Panel" : "Show Effects Panel") {
+                    look.showsEffectsPanel.toggle()
+                }
+                .keyboardShortcut("e")
                 Toggle("Hide Controls", isOn: $look.cleanCapture)
                     .keyboardShortcut("h", modifiers: [.command, .shift])
                 Toggle("Captions", isOn: $look.showsCaptions)
@@ -33,7 +37,10 @@ struct DEChartApp: App {
 ///     --replay                 synthetic replay data instead of Hyperliquid
 ///     --series candles|line|both
 ///     --preset <name>          one of the built-in presets
-///     --effects                open the effects panel
+///     --effects                open the effects panel (the showcase slides it open by itself)
+///     --no-panel               keep the panel closed during the showcase
+///     --panel-section <id>     scroll the panel to a section: top, line, glow or grid
+///     --window <W>x<H>         set the window content size (macOS)
 ///     --showcase               run the scripted tour (uses replay data)
 ///     --clean                  hide controls for clean capture
 ///     --captions               show step captions during the showcase
@@ -47,13 +54,18 @@ struct LaunchOptions {
     var clean = false
     var captions = false
     var snapshotPath: String?
+    var panelSection: String?
+    var noPanel = false
+    var windowSize: CGSize?
 
     init(arguments: [String]) {
         func value(_ flag: String) -> String? {
             guard let i = arguments.firstIndex(of: flag), i + 1 < arguments.count else { return nil }
             return arguments[i + 1]
         }
-        if arguments.contains("--replay") || arguments.contains("--showcase") { source = .replay }
+        // Unit tests run inside the app; never touch the network from there.
+        let testing = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        if arguments.contains("--replay") || arguments.contains("--showcase") || testing { source = .replay }
         switch value("--series") {
         case "candles": series = .candles
         case "line": series = .line
@@ -63,9 +75,14 @@ struct LaunchOptions {
         if let name = value("--preset") {
             preset = ChartPreset.builtIn.first { $0.name.lowercased() == name.lowercased() }
         }
-        showsEffects = arguments.contains("--effects")
+        panelSection = value("--panel-section")
         showcase = arguments.contains("--showcase")
         clean = arguments.contains("--clean")
+        noPanel = arguments.contains("--no-panel")
+        showsEffects = !noPanel && (arguments.contains("--effects") || panelSection != nil)
+        if let size = value("--window")?.split(separator: "x").compactMap({ Double($0) }), size.count == 2 {
+            windowSize = CGSize(width: size[0], height: size[1])
+        }
         captions = arguments.contains("--captions")
         snapshotPath = value("--snapshot")
     }

@@ -166,7 +166,9 @@ xcodegen generate
 open DEChart.xcodeproj
 ```
 
-Run the **DEChart** scheme. The toolbar switches data source, market, interval, and series. The sliders button opens the effects panel, which is generated from the manifests and saves and loads presets as JSON.
+Run the **DEChart** scheme. The toolbar switches data source, market, interval, and series. The sidebar button (or ⌘E) slides open the effects panel on the left. Its controls are generated from the manifests: sliders, switches and color pickers for line, glow and grid, with preset and series pickers on top and JSON preset save and load. The panel scrolls, and help text is in tooltips.
+
+The showcase (**Demo > Run Showcase**, ⌘R) slides the panel open and drives the same controls, so the sliders move as the look changes. For videos, record the real window rather than rendering offscreen: `--render-showcase` can't draw SwiftUI controls or axis labels.
 
 Launch arguments, useful for recording:
 
@@ -176,19 +178,23 @@ Launch arguments, useful for recording:
 | `--series candles\|line\|both` | Initial series |
 | `--preset <name>` | Apply a built-in preset |
 | `--effects` | Open the effects panel |
+| `--panel-section top\|line\|glow\|grid` | Open the panel scrolled to a section |
+| `--no-panel` | Keep the panel closed during the showcase |
+| `--window <W>x<H>` | Set the window size (macOS) |
 | `--showcase` | Run the scripted feature tour on replay data (also **Demo > Run Showcase**, ⌘R) |
 | `--clean` | Hide controls and labels (⌘⇧H) |
 | `--captions` | Show captions during the showcase |
-| `--render-showcase <dir>` | Render the tour offscreen to PNG frames, then quit |
+| `--render-showcase <dir>` | Render the chart offscreen to PNG frames (no panel or labels), then quit |
 
 ## Tests
 
 ```sh
 xcodebuild -scheme DEChartEngine -destination 'platform=macOS' test
 (cd Demo/DEMarketData && swift test)
+(cd Demo && xcodegen generate && xcodebuild -scheme DEChart -destination 'platform=macOS' test)
 ```
 
-The engine tests cover viewport math, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, and glow.
+The engine tests cover viewport math, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, glow, and the grid. The demo tests cover the showcase timeline and launch options.
 
 ## Versioning
 
