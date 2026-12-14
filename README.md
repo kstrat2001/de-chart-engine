@@ -10,6 +10,7 @@ DEChartEngine has no networking and makes no assumptions about where your data c
 - Line series with round joins and caps, antialiased at any width, with an optional gradient area fill
 - Candles, line, or a line over candles, sharing one viewport
 - Glow effect with falloff, core heat, and an animated pulse
+- Live candle: the forming candle grows and shrinks smoothly toward each new price (frame-rate independent), with a last-price line and a right-edge price label colored up or down
 - Price and time grid at round steps (1, 2 or 5 × 10ⁿ), pixel-aligned, with axis labels from the same ticks
 - Effect parameters described by manifests (name, type, default, range), so UIs can be generated from them
 - Presets saved and loaded as versioned JSON
@@ -81,6 +82,7 @@ Each effect has an `EffectManifest` listing its parameters. `EffectLibrary.built
 | `line` | `width`, `color`, `fill`, `fillOpacity`, `fillFade` |
 | `glow` | `intensity`, `radius`, `falloff`, `color`, `coreHeat`, `pulseSpeed`, `pulseAmount` |
 | `grid` | `color`, `opacity`, `width`, `majorBoost`, `dashed`, `dashLength`, `horizontal`, `vertical` |
+| `live` | `smoothing`, `pulse`, `pulseSpeed`, `priceLine`, `lineOpacity`, `label` |
 
 Each parameter is a float with a range, a toggle, or a color, with a default and a help string. Values are clamped to the manifest, and missing values fall back to defaults.
 
@@ -93,6 +95,12 @@ effects.setEnabled(false, "glow")
 // Blend between two looks, for example to animate a transition.
 let halfway = ChartEffects.interpolate(ChartPreset.minimal.effects, ChartPreset.neon.effects, 0.5)
 ```
+
+### Live candle
+
+Update the last candle in place (same open time) and the chart eases to it instead of popping: the drawn open, high, low and close of the newest candle move a fraction of the way to their targets each frame, `1 − exp(−3·dt / smoothing)`, so `smoothing` (seconds) is the time to cover about 95% of a jump, whatever the display's refresh rate. A new candle grows from its open. The auto-fit price range follows the targets, so the grid and labels stay put while the candle eases; the camera itself still jumps when a new extreme is reached.
+
+`pulse` brightens the live candle with a slow sine (`pulseSpeed` in Hz). `priceLine` draws a dashed line at the drawn last price, and `label` shows it as a tag on the right edge, green when the candle (or line) is up and red when down. The label is a SwiftUI overlay that follows the easing line every frame. Set `smoothing` to 0 for instant updates, or disable the effect to turn all of this off.
 
 ### Grid
 
@@ -149,7 +157,7 @@ let image: CGImage? = renderer.snapshot(width: 1600, height: 800)
 ## Architecture
 
 - **View.** `ChartView` hosts a `CAMetalLayer` view and maps gestures onto `ChartViewport`. Frames render on a dedicated thread driven by `CAMetalDisplayLink` at the display's refresh rate (120 Hz on ProMotion), so SwiftUI work on the main thread never delays a frame and frames never block the main thread. `ChartRenderer` also works as an `MTKViewDelegate` (main-thread rendering) and offscreen.
-- **Data on the GPU, camera in the shader.** Candles (open, high, low, close) and line values live in GPU buffers in data space, relative to a base price for float32 precision. New data is written from the first sample that changed (an append or the live candle), never rebuilt per frame. Pan, zoom and the price auto-fit are a camera uniform that the vertex shaders apply; line capsules and glow are expanded in screen space after the transform. The visible min/max comes from a segment tree in O(log n).
+- **Data on the GPU, camera in the shader.** Candles (open, high, low, close) and line values live in GPU buffers in data space, relative to a base price for float32 precision. New data is written from the first sample that changed (an append or the live candle), never rebuilt per frame. The easing candle is the only thing written every frame: its drawn values are a tail write of one 16-byte candle (plus one line sample) into the current frame's buffer, and the last-price line is one extra grid instance. The animation clock is the render thread's, so it costs the main thread nothing. Pan, zoom and the price auto-fit are a camera uniform that the vertex shaders apply; line capsules and glow are expanded in screen space after the transform. The visible min/max comes from a segment tree in O(log n).
 - **Grid.** One instanced quad per line, drawn first. `GridTicks` computes tick positions on the CPU and they are snapped to whole pixels. Lines are rebuilt only when the viewport, size, data or grid settings change.
 - **Lines and glow.** Each line segment is a quad around a capsule whose distance field is evaluated in the fragment shader, so joins, caps, antialiasing, and glow come from the same distance. Segments render into a memoryless layer with max blending and are composited in tile memory, so overlapping segments don't double up.
 - **Metal 4.** `MTL4CommandQueue`, command allocators, argument tables, and residency sets, with three frames in flight. The render thread waits for a free frame slot instead of dropping frames.
@@ -158,6 +166,8 @@ let image: CGImage? = renderer.snapshot(width: 1600, height: 800)
 ## Demo app
 
 `Demo/` contains a macOS and iOS demo app that uses every feature. It isn't part of the package. It adds a `DEMarketData` package with a read-only Hyperliquid source and a deterministic replay source.
+
+Live candles: `HyperliquidSource` keeps the forming candle current from the trades stream (close is the last trade, high and low extend, volume accumulates), publishes it at most once per frame, starts the next candle at the interval boundary on its own clock, and lets the exchange's candle message replace it whenever it arrives (`LiveCandleBuilder`, `LiveCandleMerger`). The replay source can emit ticks inside each candle (`ticksPerCandle`): a seeded random walk that reaches the candle's exact high and low and ends at its close, so offline demos and the showcase show candles forming. The demo's synthetic replay uses 40 ticks per candle.
 
 ```sh
 brew install xcodegen
@@ -178,7 +188,7 @@ Launch arguments, useful for recording:
 | `--series candles\|line\|both` | Initial series |
 | `--preset <name>` | Apply a built-in preset |
 | `--effects` | Open the effects panel |
-| `--panel-section top\|line\|glow\|grid` | Open the panel scrolled to a section |
+| `--panel-section top\|line\|live\|glow\|grid` | Open the panel scrolled to a section |
 | `--no-panel` | Keep the panel closed during the showcase |
 | `--window <W>x<H>` | Set the window size (macOS) |
 | `--perf` | Show the performance HUD and log frame timing every two seconds (HUD also **Demo > Performance HUD**, ⌘⇧P) |
@@ -202,7 +212,7 @@ xcodebuild -scheme DEChartEngine -destination 'platform=macOS' test
 (cd Demo && xcodegen generate && xcodebuild -scheme DEChart -destination 'platform=macOS' test)
 ```
 
-The engine tests cover viewport math, the min/max index and incremental GPU uploads, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, glow, and the grid. The demo tests cover the showcase timeline and launch options.
+The engine tests cover viewport math, the min/max index and incremental GPU uploads, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, glow, the grid and the last-price line, and the live candle's easing math (frame-rate independence, settling, wick covering the body) and animator (growth from the open, rollover, retirement). The DEMarketData tests cover the trade merge (close, range, volume, authoritative candle, rollover by trade and by clock, stale and repeated trades, coalescing) and the replay's intra-candle walk. The demo tests cover the showcase timeline and launch options.
 
 ## Versioning
 
@@ -220,6 +230,7 @@ Planned, not yet implemented:
 - Depth chart
 - Order book heatmap
 - Playback of historical data at variable speed
+- Animated price camera, so the visible range eases when a live candle makes a new high or low
 
 ## License
 
