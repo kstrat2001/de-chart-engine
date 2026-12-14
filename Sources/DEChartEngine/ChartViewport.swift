@@ -63,6 +63,11 @@ public struct ChartViewport: Sendable, Equatable {
                 high = max(high, v)
             }
         }
+        return padded(low: low, high: high, padding: padding)
+    }
+
+    /// Pads a low/high pair by padding of the span on each side; nil unless both are finite.
+    public static func padded(low: Double, high: Double, padding: Double = 0.06) -> (min: Double, max: Double)? {
         guard low.isFinite, high.isFinite else { return nil }
         var span = high - low
         if span <= 0 { span = max(abs(high) * 0.001, 1e-9) }

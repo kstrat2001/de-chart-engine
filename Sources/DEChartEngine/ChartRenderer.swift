@@ -2,30 +2,181 @@ import CoreGraphics
 import Metal
 import MetalKit
 import QuartzCore
+import os
 import simd
 
 /// Draws a grid, candles, a line series with area fill, and line effects using the Metal 4 command model
 /// (MTL4CommandQueue, command allocators, argument tables, residency sets).
-/// Drives an MTKView, or renders offscreen with `snapshot(width:height:)`.
 ///
-/// One render pass per frame: area fill and candles go to the drawable; the line and its glow go to
+/// Data lives on the GPU in data space: each candle is (open, high, low, close) and each line point a value,
+/// stored relative to a base price for float precision and indexed by sample. Buffers are updated only from
+/// the first sample that changed (appends and the live candle), never rebuilt per frame. Pan, zoom and the
+/// price auto-fit are a camera uniform the vertex shaders apply; line capsules and glow are expanded in screen
+/// space after that transform. The visible min/max comes from a segment tree, and grid lines are rebuilt only
+/// when the camera, size, data or grid settings change.
+///
+/// One render pass per frame: grid, area fill and candles go to the drawable; the line and its glow go to
 /// a memoryless layer attachment with max blending, which a final full-screen draw composites over
 /// the frame by reading it from tile memory.
+///
+/// startDisplayLink(layer:scale:) renders on a dedicated thread driven by CAMetalDisplayLink, so frames never
+/// wait on (or block) the main thread. It also works as an MTKViewDelegate, and renders offscreen with
+/// snapshot(width:height:).
 @MainActor
 public final class ChartRenderer: NSObject, MTKViewDelegate {
-    public var candles: [ChartCandle] = [] { didSet { resolveLine() } }
-    /// Values for the line series, aligned with candle indices. `nil` uses the candle closes.
-    public var lineValues: [Double]? { didSet { resolveLine() } }
-    public var series: ChartSeries = .candles
-    public var effects: ChartEffects = .standard
-    public var viewport = ChartViewport()
-    public var style = ChartStyle()
+    public var candles: [ChartCandle] = [] { didSet { core.update { $0.candles = candles; $0.dataVersion &+= 1 } } }
+    /// Values for the line series, aligned with candle indices. nil uses the candle closes.
+    public var lineValues: [Double]? { didSet { core.update { $0.lineValues = lineValues; $0.dataVersion &+= 1 } } }
+    public var series: ChartSeries = .candles { didSet { core.update { $0.series = series } } }
+    public var effects: ChartEffects = .standard { didSet { core.update { $0.effects = effects } } }
+    public var viewport = ChartViewport() { didSet { core.update { $0.viewport = viewport } } }
+    public var style = ChartStyle() { didSet { core.update { $0.style = style } } }
     /// Set when setup failed (for example on a GPU without Metal 4).
-    public private(set) var setupError: String?
+    public var setupError: String? { core.setupError }
 
-    public static let pixelFormat = MTLPixelFormat.bgra8Unorm
+    public static let pixelFormat = ChartRenderCore.pixelFormat
+
+    let core = ChartRenderCore()
+    private var displayLink: ChartDisplayLinkDriver?
+
+    public override init() {
+        super.init()
+    }
+
+    public var isReady: Bool { core.isReady }
+
+    // MARK: Display link (render thread)
+
+    /// Renders into the layer on a dedicated thread, paced by CAMetalDisplayLink at up to the display's refresh rate.
+    /// scale converts points to pixels (the layer's contentsScale).
+    public func startDisplayLink(layer: CAMetalLayer, scale: CGFloat, maximumFPS: Int = 120) {
+        core.update { $0.scale = Float(scale); $0.targetFPS = maximumFPS }
+        if let displayLink, displayLink.layer === layer {
+            displayLink.setMaximumFPS(maximumFPS)
+            return
+        }
+        stopDisplayLink()
+        core.configure(layer: layer)
+        displayLink = ChartDisplayLinkDriver(core: core, layer: layer, maximumFPS: maximumFPS)
+    }
+
+    public func stopDisplayLink() {
+        displayLink?.stop()
+        displayLink = nil
+    }
+
+    /// Points-to-pixels scale for display-link rendering.
+    public func setScale(_ scale: CGFloat) { core.update { $0.scale = Float(scale) } }
+
+    // MARK: MTKView
+
+    /// Makes this renderer the view's delegate and configures the view to match. Frames render on the main thread.
+    public func attach(to view: MTKView) {
+        view.device = core.device
+        view.colorPixelFormat = Self.pixelFormat
+        view.framebufferOnly = true
+        view.preferredFramesPerSecond = 120
+        view.delegate = self
+        if let layer = view.layer as? CAMetalLayer { core.configure(layer: layer, setDevice: false) }
+    }
+
+    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+    public func draw(in view: MTKView) {
+        guard isReady else { return }
+        let size = view.drawableSize
+        guard size.width > 0, size.height > 0 else { return }
+        if let layer = view.layer as? CAMetalLayer { core.configure(layer: layer, setDevice: false) }
+        let scale = Float(size.width / max(view.bounds.width, 1))
+        let fps = view.preferredFramesPerSecond
+        core.update { $0.scale = scale; $0.targetFPS = fps }
+        let t0 = CACurrentMediaTime()
+        let interval = ChartPerfMonitor.signposter.beginInterval("DrawableWait")
+        let drawable = view.currentDrawable
+        ChartPerfMonitor.signposter.endInterval("DrawableWait", interval)
+        guard let drawable else { return }
+        core.renderToDrawable(drawable, startedAt: t0, waitEnded: CACurrentMediaTime())
+    }
+
+    // MARK: Offscreen
+
+    /// Renders the current state offscreen and returns the image. Blocks until the GPU finishes.
+    /// time drives animated effects such as the glow pulse.
+    public func snapshot(width: Int, height: Int, scale: Float = 2, time: Float = 0) -> CGImage? {
+        core.snapshot(width: width, height: height, scale: scale, time: time)
+    }
+}
+
+/// The renderer's 0.1 name.
+@available(*, deprecated, renamed: "ChartRenderer")
+public typealias CandleRenderer = ChartRenderer
+
+enum RendererError: Error {
+    case setup(String)
+}
+
+/// What the main thread hands the render thread. Arrays are copy-on-write, so a copy is cheap.
+struct RenderInputs: Sendable {
+    var candles: [ChartCandle] = []
+    var lineValues: [Double]?
+    var series: ChartSeries = .candles
+    var effects: ChartEffects = .standard
+    var viewport = ChartViewport()
+    var style = ChartStyle()
+    var dataVersion = 0
+    var scale: Float = 2
+    var targetFPS = 120
+}
+
+/// Drives a ChartRenderCore from CAMetalDisplayLink on its own thread.
+final class ChartDisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
+    let layer: CAMetalLayer
+    private let core: ChartRenderCore
+    private let link: CAMetalDisplayLink
+    private let thread: Thread
+
+    init(core: ChartRenderCore, layer: CAMetalLayer, maximumFPS: Int) {
+        self.core = core
+        self.layer = layer
+        link = CAMetalDisplayLink(metalLayer: layer)
+        nonisolated(unsafe) let link = self.link
+        thread = Thread {
+            link.add(to: .current, forMode: .default)
+            while !Thread.current.isCancelled {
+                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+            }
+            link.invalidate()
+        }
+        super.init()
+        link.preferredFrameLatency = 1
+        setMaximumFPS(maximumFPS)
+        link.delegate = self
+        thread.name = "DEChart render"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+    }
+
+    func setMaximumFPS(_ fps: Int) {
+        let maxFPS = Float(max(fps, 30))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxFPS), maximum: maxFPS, preferred: maxFPS)
+    }
+
+    func stop() {
+        link.isPaused = true
+        thread.cancel()
+    }
+
+    func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
+        let now = CACurrentMediaTime()
+        core.renderToDrawable(update.drawable, startedAt: now, waitEnded: now)
+    }
+}
+
+/// The Metal side of ChartRenderer. Thread-safe: inputs arrive through update(_:), and rendering is serialized.
+final class ChartRenderCore: @unchecked Sendable {
+    static let pixelFormat = MTLPixelFormat.bgra8Unorm
     static let layerFormat = MTLPixelFormat.rgba16Float
-    private static let framesInFlight = 3
+    static let framesInFlight = 3
     private static let headerSize = 256
     private static let lineUniformsOffset = 128
 
@@ -39,7 +190,11 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
 
     private enum Blend { case off, over, max }
 
-    private var device: (any MTLDevice)?
+    private let inputs = OSAllocatedUnfairLock(initialState: RenderInputs())
+    private let renderLock = NSLock()
+
+    private(set) var device: (any MTLDevice)?
+    private(set) var setupError: String?
     #if targetEnvironment(simulator)
     // The iOS Simulator has no Metal 4 command model; it uses the classic queue so the app still runs there.
     private var queue: (any MTLCommandQueue)?
@@ -49,25 +204,60 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     private var allocators: [any MTL4CommandAllocator] = []
     private var argumentTable: (any MTL4ArgumentTable)?
     private var residencySet: (any MTLResidencySet)?
-    private var layerResidencyAdded = false
+    private var layersWithResidency: [ObjectIdentifier] = []
     #endif
     private var pipelines: Pipelines?
     private var frameEvent: (any MTLSharedEvent)?
-    private var frameBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: 3)
     private var layerTexture: (any MTLTexture)?
     private var frameNumber: UInt64 = 0
-    private var resolvedLine: [Double] = []
     private let startTime = CACurrentMediaTime()
 
-    public override init() {
-        super.init()
+    // Per frame slot: uniforms + grid, and the slot's copy of the data. Each slot is written only
+    // after the GPU finished its previous frame, so updates never race the GPU.
+    private var frameBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
+    private var candleBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
+    private var lineBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
+    /// First sample each slot still needs to copy (Int.max = up to date).
+    private var candleDirty = Array(repeating: 0, count: framesInFlight)
+    private var lineDirty = Array(repeating: 0, count: framesInFlight)
+    private var slotGridKey: [GridKey?] = Array(repeating: nil, count: framesInFlight)
+    private var slotGridCount = Array(repeating: 0, count: framesInFlight)
+
+    // CPU copy of what's uploaded, the base the GPU values are relative to, and min/max indexes.
+    private var dataVersion = -1
+    private var candles: [ChartCandle] = []
+    private var line: [Double] = []
+    private var base: Double = 0
+    private var candleRanges = RangeIndex()
+    private var lineRanges = RangeIndex()
+    private var grid: (key: GridKey, lines: [GridLineInstance])?
+
+    init() {
         setUp()
     }
 
-    public var isReady: Bool { pipelines != nil }
+    var isReady: Bool { pipelines != nil }
 
-    private func resolveLine() {
-        resolvedLine = lineValues ?? candles.map(\.close)
+    func update(_ body: (inout RenderInputs) -> Void) {
+        inputs.withLockUnchecked { body(&$0) }
+    }
+
+    func configure(layer: CAMetalLayer, setDevice: Bool = true) {
+        renderLock.lock()
+        defer { renderLock.unlock() }
+        if setDevice {
+            layer.device = device
+            layer.pixelFormat = Self.pixelFormat
+            layer.framebufferOnly = true
+            layer.maximumDrawableCount = 3
+        }
+        #if !targetEnvironment(simulator)
+        let id = ObjectIdentifier(layer)
+        if let queue, !layersWithResidency.contains(id) {
+            queue.addResidencySet(layer.residencySet)
+            layersWithResidency.append(id)
+        }
+        #endif
     }
 
     // MARK: Setup
@@ -178,38 +368,45 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
             grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
     }
 
-    /// Makes this renderer the view's delegate and configures the view to match.
-    public func attach(to view: MTKView) {
-        view.device = device
-        view.colorPixelFormat = Self.pixelFormat
-        view.framebufferOnly = true
-        view.preferredFramesPerSecond = 120
-        view.delegate = self
-    }
+    // MARK: Rendering entry points
 
-    // MARK: MTKViewDelegate
+    /// Renders one frame into a drawable and presents it. startedAt is when the frame began (before any
+    /// drawable wait), waitEnded when the drawable was in hand.
+    func renderToDrawable(_ drawable: any CAMetalDrawable, startedAt t0: Double, waitEnded t1: Double) {
+        let recorder = ChartPerfMonitor.recorder
+        let perfOn = recorder.isEnabled
+        let signposter = ChartPerfMonitor.signposter
+        let interval = signposter.beginInterval("Frame")
+        defer { signposter.endInterval("Frame", interval) }
+        if perfOn { recorder.draw(at: t0) }
 
-    public func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+        renderLock.lock()
+        let state = inputs.withLock { $0 }
+        var timing = Timing()
+        let rendered = render(to: drawable.texture, state: state, scale: state.scale,
+                              time: Float(t1 - startTime), drawable: drawable, timing: &timing,
+                              presentHook: perfOn ? { recorder.trackPresent(drawable, acquiredAt: t0) } : nil)
+        renderLock.unlock()
 
-    public func draw(in view: MTKView) {
-        guard isReady else { return }
-        #if !targetEnvironment(simulator)
-        if !layerResidencyAdded, let queue, let layer = view.layer as? CAMetalLayer {
-            queue.addResidencySet(layer.residencySet)
-            layerResidencyAdded = true
+        guard perfOn else { return }
+        if rendered {
+            recorder.frame(cpu: CACurrentMediaTime() - t1, prepare: timing.prepare, encode: timing.encode, wait: t1 - t0)
+        } else {
+            recorder.dropped()
         }
-        #endif
-        let size = view.drawableSize
-        guard size.width > 0, size.height > 0, let drawable = view.currentDrawable else { return }
-        let scale = Float(size.width / max(view.bounds.width, 1))
-        render(to: drawable.texture, scale: scale, time: Float(CACurrentMediaTime() - startTime), drawable: drawable)
+        if var stats = recorder.drainIfDue(now: CACurrentMediaTime()) {
+            stats.targetFPS = state.targetFPS
+            stats.candles = max(state.candles.count, state.lineValues?.count ?? 0)
+            stats.visibleCandles = timing.visible
+            stats.pixelSize = CGSize(width: drawable.texture.width, height: drawable.texture.height)
+            let published = stats
+            Task { @MainActor in ChartPerfMonitor.shared.receive(published) }
+        }
     }
 
-    // MARK: Offscreen
-
-    /// Renders the current state offscreen and returns the image. Blocks until the GPU finishes.
-    /// `time` drives animated effects such as the glow pulse.
-    public func snapshot(width: Int, height: Int, scale: Float = 2, time: Float = 0) -> CGImage? {
+    func snapshot(width: Int, height: Int, scale: Float, time: Float) -> CGImage? {
+        renderLock.lock()
+        defer { renderLock.unlock() }
         guard isReady, let device, let frameEvent, width > 0, height > 0 else { return nil }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Self.pixelFormat, width: width, height: height, mipmapped: false)
         descriptor.usage = [.renderTarget, .shaderRead]
@@ -223,11 +420,11 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
             residencySet?.commit()
         }
         #endif
-        // Wait for any in-flight frames so the snapshot frame isn't dropped.
-        _ = frameEvent.wait(untilSignaledValue: frameNumber, timeoutMS: 5_000)
         let target = frameNumber + 1
-        render(to: texture, scale: scale, time: time, drawable: nil)
-        guard frameNumber == target, frameEvent.wait(untilSignaledValue: target, timeoutMS: 10_000) else { return nil }
+        var timing = Timing()
+        let state = inputs.withLock { $0 }
+        guard render(to: texture, state: state, scale: scale, time: time, drawable: nil, timing: &timing, presentHook: nil),
+              frameNumber == target, frameEvent.wait(untilSignaledValue: target, timeoutMS: 10_000) else { return nil }
 
         let bytesPerRow = width * 4
         var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
@@ -239,16 +436,120 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
                        provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
+    // MARK: Data upload
+
+    /// Syncs the CPU copy, min/max indexes and per-slot dirty ranges with new inputs.
+    private func syncData(_ state: RenderInputs) {
+        guard state.dataVersion != dataVersion else { return }
+        dataVersion = state.dataVersion
+        let newLine = state.lineValues ?? state.candles.map(\.close)
+        let candleStart = Self.firstDifference(candles, state.candles)
+        let lineStart = Self.firstDifference(line, newLine)
+        candles = state.candles
+        line = newLine
+
+        // Rebase when the data is replaced from the start, or drifts far from the base.
+        var rebase = candleStart == 0 && lineStart == 0
+        if let first = candles.first?.close ?? line.first(where: { $0.isFinite }), abs(first - base) > max(abs(base) * 0.5, 1) {
+            rebase = true
+        }
+        if rebase {
+            base = candles.first?.close ?? line.first(where: { $0.isFinite }) ?? 0
+            for s in 0..<Self.framesInFlight { candleDirty[s] = 0; lineDirty[s] = 0 }
+        } else {
+            for s in 0..<Self.framesInFlight {
+                candleDirty[s] = min(candleDirty[s], candleStart)
+                lineDirty[s] = min(lineDirty[s], lineStart)
+            }
+        }
+        let c = candles
+        candleRanges.update(count: c.count, from: candleStart, low: { c[$0].low }, high: { c[$0].high })
+        let l = line
+        lineRanges.update(count: l.count, from: lineStart, low: { l[$0] }, high: { l[$0] })
+    }
+
+    /// First index where the arrays differ (the shorter count if one is a prefix of the other).
+    static func firstDifference<T: Equatable>(_ a: [T], _ b: [T]) -> Int {
+        let n = min(a.count, b.count)
+        var i = 0
+        a.withUnsafeBufferPointer { pa in
+            b.withUnsafeBufferPointer { pb in
+                if pa.baseAddress == pb.baseAddress { i = n; return }
+                while i < n && pa[i] == pb[i] { i += 1 }
+            }
+        }
+        return i
+    }
+
+    /// Makes sure the slot's data buffers hold every sample, copying only what changed since the slot last ran.
+    private func uploadData(slot: Int) -> (candles: (any MTLBuffer)?, line: (any MTLBuffer)?) {
+        let cb = ensureCapacity(&candleBuffers[slot], count: candles.count, stride: MemoryLayout<SIMD4<Float>>.stride,
+                                label: "candles \(slot)", dirty: &candleDirty[slot])
+        if let cb, candleDirty[slot] < candles.count {
+            let p = cb.contents().bindMemory(to: SIMD4<Float>.self, capacity: candles.count)
+            for i in candleDirty[slot]..<candles.count {
+                let k = candles[i]
+                p[i] = SIMD4(Float(k.open - base), Float(k.high - base), Float(k.low - base), Float(k.close - base))
+            }
+        }
+        candleDirty[slot] = Int.max
+        let lb = ensureCapacity(&lineBuffers[slot], count: line.count, stride: MemoryLayout<Float>.stride,
+                                label: "line \(slot)", dirty: &lineDirty[slot])
+        if let lb, lineDirty[slot] < line.count {
+            let p = lb.contents().bindMemory(to: Float.self, capacity: line.count)
+            for i in lineDirty[slot]..<line.count { p[i] = Float(line[i] - base) }
+        }
+        lineDirty[slot] = Int.max
+        return (cb, lb)
+    }
+
+    private func ensureCapacity(_ buffer: inout (any MTLBuffer)?, count: Int, stride: Int, label: String, dirty: inout Int) -> (any MTLBuffer)? {
+        let needed = max(count, 1) * stride
+        if let buffer, buffer.length >= needed { return buffer }
+        var capacity = 1024
+        while capacity < count + count / 2 { capacity *= 2 }
+        let new = device?.makeBuffer(length: capacity * stride, options: .storageModeShared)
+        new?.label = label
+        swapResidency(old: buffer, new: new)
+        buffer = new
+        dirty = 0
+        return new
+    }
+
+    private func swapResidency(old: (any MTLBuffer)?, new: (any MTLBuffer)?) {
+        #if !targetEnvironment(simulator)
+        if let old { residencySet?.removeAllocation(old) }
+        if let new { residencySet?.addAllocation(new) }
+        residencySet?.commit()
+        #endif
+    }
+
     // MARK: Frame
 
     private struct Frame {
         var buffer: any MTLBuffer
-        var candleCount: Int
-        var pointCount: Int
-        var pointsOffset: Int
+        var candleBuffer: (any MTLBuffer)?
+        var lineBuffer: (any MTLBuffer)?
+        var candleRange: Range<Int>
+        var lineRange: Range<Int>
         var gridCount: Int
         var gridOffset: Int
         var drawFill: Bool
+    }
+
+    struct Timing {
+        var prepare: Double = 0
+        var encode: Double = 0
+        var visible = 0
+    }
+
+    /// Inputs that decide the grid lines; they're rebuilt only when this changes.
+    struct GridKey: Equatable {
+        var lo, hi, min, max: Double
+        var size: SIMD2<Float>
+        var scale: Float
+        var effects: ChartEffects
+        var dataVersion: Int
     }
 
     private func layer(width: Int, height: Int) -> (any MTLTexture)? {
@@ -264,133 +565,158 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
         return layerTexture
     }
 
-    /// Fills this frame's buffer with uniforms, visible candles and line points.
-    private func prepareFrame(slot: Int, size: CGSize, scale: Float, time: Float) -> Frame? {
+    /// Visible min/max of the shown series over first..<last, padded like ChartViewport.valueRange.
+    private func visibleRange(first: Int, last: Int, showCandles: Bool, showLine: Bool) -> (min: Double, max: Double)? {
+        var low = Double.infinity
+        var high = -Double.infinity
+        if showCandles, let r = candleRanges.query(first, min(last, candles.count)) { low = min(low, r.min); high = max(high, r.max) }
+        if showLine, let r = lineRanges.query(first, min(last, line.count)) { low = min(low, r.min); high = max(high, r.max) }
+        return ChartViewport.padded(low: low, high: high)
+    }
+
+    /// Writes this frame's uniforms (and the grid when it changed) and brings the slot's data up to date.
+    private func prepareFrame(slot: Int, state: RenderInputs, size: CGSize, scale: Float, time: Float) -> Frame? {
         guard let device else { return nil }
+        syncData(state)
+        let series = state.series, effects = state.effects, style = state.style
         let showCandles = series.contains(.candles) && !candles.isEmpty
-        let showLine = series.contains(.line) && resolvedLine.count >= 2
-        let count = max(candles.count, resolvedLine.count)
-        let (lo, hi) = viewport.visibleRange(candleCount: count)
+        let showLine = series.contains(.line) && line.count >= 2
+        let count = max(candles.count, line.count)
+        let (lo, hi) = state.viewport.visibleRange(candleCount: count)
         let first = max(0, Int(lo.rounded(.down)))
-        guard let range = ChartViewport.valueRange(candles: showCandles ? candles : [], line: showLine ? resolvedLine : nil, lo: lo, hi: hi) else { return nil }
+        let last = Int(hi.rounded(.up))
+        guard let range = visibleRange(first: first, last: last, showCandles: showCandles, showLine: showLine) else { return nil }
 
-        let candleRange = showCandles ? first..<max(first, min(candles.count, Int(hi.rounded(.up)))) : 0..<0
+        let candleRange = showCandles ? first..<max(first, min(candles.count, last)) : 0..<0
         // One extra point on each side so the line runs off the edges.
-        let lineRange = showLine ? max(0, first - 1)..<max(max(0, first - 1), min(resolvedLine.count, Int(hi.rounded(.up)) + 1)) : 0..<0
-        let pointsOffset = (Self.headerSize + candleRange.count * MemoryLayout<CandleInstance>.stride + 15) & ~15
-        let gridOffset = (pointsOffset + lineRange.count * MemoryLayout<SIMD2<Float>>.stride + 15) & ~15
-        let needed = gridOffset + GridGeometry.maxLines * MemoryLayout<GridLineInstance>.stride
+        let lineFirst = max(0, first - 1)
+        let lineRange = showLine ? lineFirst..<max(lineFirst, min(line.count, last + 1)) : 0..<0
 
+        let gridOffset = Self.headerSize
+        let needed = gridOffset + GridGeometry.maxLines * MemoryLayout<GridLineInstance>.stride
         var buffer = frameBuffers[slot]
         if buffer == nil || buffer!.length < needed {
-            buffer = device.makeBuffer(length: max(needed * 2, 16_384), options: .storageModeShared)
-            buffer?.label = "chart frame \(slot)"
-            #if !targetEnvironment(simulator)
-            if let old = frameBuffers[slot] { residencySet?.removeAllocation(old) }
-            if let buffer {
-                residencySet?.addAllocation(buffer)
-                residencySet?.commit()
-            }
-            #endif
-            frameBuffers[slot] = buffer
+            let new = device.makeBuffer(length: max(needed, 16_384), options: .storageModeShared)
+            new?.label = "chart frame \(slot)"
+            swapResidency(old: frameBuffers[slot], new: new)
+            frameBuffers[slot] = new
+            slotGridKey[slot] = nil
+            buffer = new
         }
         guard let buffer else { return nil }
+        let data = uploadData(slot: slot)
 
-        // Values are uploaded relative to the bottom of the range to keep float32 precision.
-        let base = range.min
+        // The camera: x in samples relative to an integer origin (exact in float), y relative to the data base.
         let viewportSize = SIMD2(Float(size.width), Float(size.height))
         var uniforms = ChartUniforms(
             viewportSize: viewportSize,
             xLo: Float(lo - Double(first)),
             xHi: Float(hi - Double(first)),
-            yLo: 0,
+            yLo: Float(range.min - base),
             yHi: Float(range.max - base),
             bodyFraction: style.bodyFraction,
             wickWidthPx: max(1, style.wickWidth * scale),
+            xOrigin: Int32(first),
+            pad: 0,
             upColor: style.up,
             downColor: style.down)
         buffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<ChartUniforms>.size)
         var lineUniforms = LineUniforms(effects: effects, viewportSize: viewportSize, scale: scale, time: time)
         (buffer.contents() + Self.lineUniformsOffset).copyMemory(from: &lineUniforms, byteCount: MemoryLayout<LineUniforms>.size)
 
-        let instances = (buffer.contents() + Self.headerSize).bindMemory(to: CandleInstance.self, capacity: max(candleRange.count, 1))
-        for (n, i) in candleRange.enumerated() {
-            let c = candles[i]
-            instances[n] = CandleInstance(index: Float(i - first),
-                                          open: Float(c.open - base), high: Float(c.high - base),
-                                          low: Float(c.low - base), close: Float(c.close - base))
-        }
-
-        if !lineRange.isEmpty {
-            let line = resolvedLine
-            let points = LineGeometry.screenPoints(values: { line[$0] }, range: lineRange, baseIndex: first,
-                                                   xLo: lo - Double(first), xHi: hi - Double(first),
-                                                   yLo: range.min, yHi: range.max, size: viewportSize)
-            points.withUnsafeBytes { (buffer.contents() + pointsOffset).copyMemory(from: $0.baseAddress!, byteCount: $0.count) }
-        }
-
-        // Gridlines come from the same tick computation as ChartView's axis labels.
-        var gridCount = 0
-        if effects.isEnabled("grid"),
-           let axes = GridAxes.make(range: range, candles: candles, lo: lo, hi: hi,
-                                    size: CGSize(width: Double(size.width) / Double(scale), height: Double(size.height) / Double(scale))) {
-            let lines = GridGeometry.lines(axes: axes, effects: effects, sizePx: viewportSize, scale: scale)
-            gridCount = lines.count
-            lines.withUnsafeBytes { raw in
-                if let base = raw.baseAddress { (buffer.contents() + gridOffset).copyMemory(from: base, byteCount: raw.count) }
+        // Gridlines come from the same tick computation as ChartView's axis labels; rebuilt only when their inputs change.
+        let key = GridKey(lo: lo, hi: hi, min: range.min, max: range.max, size: viewportSize, scale: scale,
+                          effects: effects, dataVersion: dataVersion)
+        if slotGridKey[slot] != key {
+            if grid?.key != key {
+                var lines: [GridLineInstance] = []
+                if effects.isEnabled("grid"),
+                   let axes = GridAxes.make(range: range, candles: candles, lo: lo, hi: hi,
+                                            size: CGSize(width: Double(size.width) / Double(scale), height: Double(size.height) / Double(scale))) {
+                    lines = GridGeometry.lines(axes: axes, effects: effects, sizePx: viewportSize, scale: scale)
+                }
+                grid = (key, lines)
             }
+            let lines = grid?.lines ?? []
+            lines.withUnsafeBytes { raw in
+                if let src = raw.baseAddress { (buffer.contents() + gridOffset).copyMemory(from: src, byteCount: raw.count) }
+            }
+            slotGridKey[slot] = key
+            slotGridCount[slot] = lines.count
         }
 
-        return Frame(buffer: buffer, candleCount: candleRange.count, pointCount: lineRange.count, pointsOffset: pointsOffset,
-                     gridCount: gridCount, gridOffset: gridOffset,
+        return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line,
+                     candleRange: candleRange, lineRange: lineRange,
+                     gridCount: slotGridCount[slot], gridOffset: gridOffset,
                      drawFill: lineUniforms.fillTopAlpha > 0.001)
     }
 
     /// Records the frame's draws through API-neutral closures, shared by the Metal 4 and simulator paths.
+    /// draw takes (primitive, vertexStart, vertexCount, instanceCount, baseInstance).
     private func encodeDraws(_ frame: Frame?, pipelines: Pipelines,
                              setPipeline: (any MTLRenderPipelineState) -> Void,
-                             draw: (MTLPrimitiveType, Int, Int) -> Void) {
+                             draw: (MTLPrimitiveType, Int, Int, Int, Int) -> Void) {
         guard let frame else { return }
-        let hasLine = frame.pointCount >= 2
         if frame.gridCount > 0 {
             setPipeline(pipelines.grid)
-            draw(.triangle, 6, frame.gridCount)
+            draw(.triangle, 0, 6, frame.gridCount, 0)
         }
+        let points = frame.lineRange
+        let hasLine = points.count >= 2
         if hasLine && frame.drawFill {
             setPipeline(pipelines.fill)
-            draw(.triangleStrip, frame.pointCount * 2, 1)
+            draw(.triangleStrip, points.lowerBound * 2, points.count * 2, 1, 0)
         }
-        if frame.candleCount > 0 {
+        if !frame.candleRange.isEmpty {
             setPipeline(pipelines.candle)
-            draw(.triangle, 12, frame.candleCount)
+            draw(.triangle, 0, 12, frame.candleRange.count, frame.candleRange.lowerBound)
         }
         if hasLine {
             setPipeline(pipelines.line)
-            draw(.triangle, 6, frame.pointCount - 1)
+            draw(.triangle, 0, 6, points.count - 1, points.lowerBound)
             setPipeline(pipelines.composite)
-            draw(.triangle, 3, 1)
+            draw(.triangle, 0, 3, 1, 0)
         }
     }
 
-    private func render(to texture: any MTLTexture, scale: Float, time: Float, drawable: (any CAMetalDrawable)?) {
+    /// Must be called with renderLock held.
+    private func render(to texture: any MTLTexture, state: RenderInputs, scale: Float, time: Float,
+                        drawable: (any CAMetalDrawable)?, timing: inout Timing, presentHook: (() -> Void)?) -> Bool {
         guard let queue, let pipelines, let frameEvent,
-              let layer = layer(width: texture.width, height: texture.height) else { return }
+              let layer = layer(width: texture.width, height: texture.height) else { return false }
+        let recorder = ChartPerfMonitor.recorder
+        let perfOn = drawable != nil && recorder.isEnabled
+        let signposter = ChartPerfMonitor.signposter
 
-        // Don't overwrite a frame's buffer or allocator while the GPU may still use it.
-        // Drop the frame rather than block the main thread when the GPU is behind.
-        if frameNumber >= UInt64(Self.framesInFlight),
-           frameEvent.signaledValue < frameNumber - UInt64(Self.framesInFlight) + 1 {
-            return
+        // Don't overwrite a slot's buffers or allocator while the GPU may still use them. Off the main
+        // thread this simply waits; the GPU is normally far ahead, so it rarely does.
+        if frameNumber >= UInt64(Self.framesInFlight) {
+            let needed = frameNumber - UInt64(Self.framesInFlight) + 1
+            if frameEvent.signaledValue < needed, !frameEvent.wait(untilSignaledValue: needed, timeoutMS: 100) {
+                return false
+            }
         }
         let slot = Int(frameNumber % UInt64(Self.framesInFlight))
         let size = CGSize(width: texture.width, height: texture.height)
-        let frame = prepareFrame(slot: slot, size: size, scale: scale, time: time)
-        let bg = style.background
+        let tPrepare = CACurrentMediaTime()
+        let prepareInterval = signposter.beginInterval("Prepare")
+        let frame = prepareFrame(slot: slot, state: state, size: size, scale: scale, time: time)
+        signposter.endInterval("Prepare", prepareInterval)
+        let tEncode = CACurrentMediaTime()
+        timing.prepare = tEncode - tPrepare
+        timing.visible = frame?.candleRange.count ?? 0
+        let encodeInterval = signposter.beginInterval("Encode")
+        defer {
+            signposter.endInterval("Encode", encodeInterval)
+            timing.encode = CACurrentMediaTime() - tEncode
+        }
+
+        let bg = state.style.background
         let clear = MTLClearColor(red: bg.x, green: bg.y, blue: bg.z, alpha: bg.w)
         let viewport = MTLViewport(originX: 0, originY: 0, width: size.width, height: size.height, znear: 0, zfar: 1)
 
         #if targetEnvironment(simulator)
-        guard let commandBuffer = queue.makeCommandBuffer() else { return }
+        guard let commandBuffer = queue.makeCommandBuffer() else { return false }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].loadAction = .clear
@@ -404,23 +730,29 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
             encoder.setViewport(viewport)
             if let frame {
                 encoder.setVertexBuffer(frame.buffer, offset: 0, index: 0)
-                encoder.setVertexBuffer(frame.buffer, offset: Self.headerSize, index: 1)
-                encoder.setVertexBuffer(frame.buffer, offset: frame.pointsOffset, index: 2)
+                encoder.setVertexBuffer(frame.candleBuffer, offset: 0, index: 1)
+                encoder.setVertexBuffer(frame.lineBuffer, offset: 0, index: 2)
                 encoder.setVertexBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
                 encoder.setVertexBuffer(frame.buffer, offset: frame.gridOffset, index: 4)
                 encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
             }
             encodeDraws(frame, pipelines: pipelines,
                         setPipeline: { encoder.setRenderPipelineState($0) },
-                        draw: { encoder.drawPrimitives(type: $0, vertexStart: 0, vertexCount: $1, instanceCount: $2) })
+                        draw: { encoder.drawPrimitives(type: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
             encoder.endEncoding()
         }
-        if let drawable { commandBuffer.present(drawable) }
+        if let drawable {
+            presentHook?()
+            commandBuffer.present(drawable)
+        }
         frameNumber += 1
         commandBuffer.encodeSignalEvent(frameEvent, value: frameNumber)
+        if perfOn {
+            commandBuffer.addCompletedHandler { cb in recorder.gpu(cb.gpuEndTime - cb.gpuStartTime) }
+        }
         commandBuffer.commit()
         #else
-        guard let commandBuffer, let argumentTable else { return }
+        guard let commandBuffer, let argumentTable else { return false }
         let allocator = allocators[slot]
         allocator.reset()
         commandBuffer.beginCommandBuffer(allocator: allocator)
@@ -441,35 +773,35 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
             if let frame {
                 let address = frame.buffer.gpuAddress
                 argumentTable.setAddress(address, index: 0)
-                argumentTable.setAddress(address + UInt64(Self.headerSize), index: 1)
-                argumentTable.setAddress(address + UInt64(frame.pointsOffset), index: 2)
+                argumentTable.setAddress(frame.candleBuffer?.gpuAddress ?? address, index: 1)
+                argumentTable.setAddress(frame.lineBuffer?.gpuAddress ?? address, index: 2)
                 argumentTable.setAddress(address + UInt64(Self.lineUniformsOffset), index: 3)
                 argumentTable.setAddress(address + UInt64(frame.gridOffset), index: 4)
                 encoder.setArgumentTable(argumentTable, stages: [.vertex, .fragment])
             }
             encodeDraws(frame, pipelines: pipelines,
                         setPipeline: { encoder.setRenderPipelineState($0) },
-                        draw: { encoder.drawPrimitives(primitiveType: $0, vertexStart: 0, vertexCount: $1, instanceCount: $2) })
+                        draw: { encoder.drawPrimitives(primitiveType: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
             encoder.endEncoding()
         }
         commandBuffer.endCommandBuffer()
 
         if let drawable { queue.waitForDrawable(drawable) }
-        queue.commit([commandBuffer])
+        if perfOn {
+            let options = MTL4CommitOptions()
+            options.addFeedbackHandler { feedback in recorder.gpu(feedback.gpuEndTime - feedback.gpuStartTime) }
+            queue.commit([commandBuffer], options: options)
+        } else {
+            queue.commit([commandBuffer])
+        }
         if let drawable {
             queue.signalDrawable(drawable)
+            presentHook?()
             drawable.present()
         }
         frameNumber += 1
         queue.signalEvent(frameEvent, value: frameNumber)
         #endif
+        return true
     }
-}
-
-/// The renderer's 0.1 name.
-@available(*, deprecated, renamed: "ChartRenderer")
-public typealias CandleRenderer = ChartRenderer
-
-enum RendererError: Error {
-    case setup(String)
 }

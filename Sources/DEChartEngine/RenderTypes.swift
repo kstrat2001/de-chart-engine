@@ -10,16 +10,11 @@ struct ChartUniforms {
     var yHi: Float
     var bodyFraction: Float
     var wickWidthPx: Float
+    /// First visible sample; x values are relative to it so they stay exact in float.
+    var xOrigin: Int32
+    var pad: Float
     var upColor: SIMD4<Float>
     var downColor: SIMD4<Float>
-}
-
-struct CandleInstance {
-    var index: Float
-    var open: Float
-    var high: Float
-    var low: Float
-    var close: Float
 }
 
 struct LineUniforms {

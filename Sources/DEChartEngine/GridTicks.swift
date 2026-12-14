@@ -176,7 +176,22 @@ extension ChartViewport {
     /// The value range the chart shows for `series`: candles, line values, or both.
     public static func displayRange(candles: [ChartCandle], lineValues: [Double]?, series: ChartSeries,
                                     lo: Double, hi: Double) -> (min: Double, max: Double)? {
-        let line = series.contains(.line) ? (lineValues ?? candles.map(\.close)) : nil
-        return valueRange(candles: series.contains(.candles) ? candles : [], line: line, lo: lo, hi: hi)
+        let first = Swift.max(0, Int(lo.rounded(.down)))
+        let last = Int(hi.rounded(.up))
+        var low = Double.infinity, high = -Double.infinity
+        if series.contains(.candles), first < Swift.min(candles.count, last) {
+            for c in candles[first..<Swift.min(candles.count, last)] { low = Swift.min(low, c.low); high = Swift.max(high, c.high) }
+        }
+        // Matches the renderer: the line counts once it has two points; nil values use the closes (no copy).
+        if series.contains(.line), (lineValues?.count ?? candles.count) >= 2 {
+            let n = lineValues?.count ?? candles.count
+            if first < Swift.min(n, last) {
+                for i in first..<Swift.min(n, last) {
+                    let v = lineValues?[i] ?? candles[i].close
+                    if v.isFinite { low = Swift.min(low, v); high = Swift.max(high, v) }
+                }
+            }
+        }
+        return padded(low: low, high: high)
     }
 }

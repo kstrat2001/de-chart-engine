@@ -148,11 +148,11 @@ let image: CGImage? = renderer.snapshot(width: 1600, height: 800)
 
 ## Architecture
 
-- **View.** `ChartView` hosts an `MTKView` and maps gestures onto `ChartViewport`.
-- **Renderer.** `ChartRenderer` writes the visible candles and line points into a per-frame shared buffer. Candles are one instanced draw call. Prices are uploaded relative to the visible range to preserve float32 precision.
-- **Grid.** One instanced quad per line, drawn first. `GridTicks` computes tick positions on the CPU and they are snapped to whole pixels.
+- **View.** `ChartView` hosts a `CAMetalLayer` view and maps gestures onto `ChartViewport`. Frames render on a dedicated thread driven by `CAMetalDisplayLink` at the display's refresh rate (120 Hz on ProMotion), so SwiftUI work on the main thread never delays a frame and frames never block the main thread. `ChartRenderer` also works as an `MTKViewDelegate` (main-thread rendering) and offscreen.
+- **Data on the GPU, camera in the shader.** Candles (open, high, low, close) and line values live in GPU buffers in data space, relative to a base price for float32 precision. New data is written from the first sample that changed (an append or the live candle), never rebuilt per frame. Pan, zoom and the price auto-fit are a camera uniform that the vertex shaders apply; line capsules and glow are expanded in screen space after the transform. The visible min/max comes from a segment tree in O(log n).
+- **Grid.** One instanced quad per line, drawn first. `GridTicks` computes tick positions on the CPU and they are snapped to whole pixels. Lines are rebuilt only when the viewport, size, data or grid settings change.
 - **Lines and glow.** Each line segment is a quad around a capsule whose distance field is evaluated in the fragment shader, so joins, caps, antialiasing, and glow come from the same distance. Segments render into a memoryless layer with max blending and are composited in tile memory, so overlapping segments don't double up.
-- **Metal 4.** `MTL4CommandQueue`, command allocators, argument tables, and residency sets, with three frames in flight. Frames are dropped rather than blocking the main thread when the GPU falls behind.
+- **Metal 4.** `MTL4CommandQueue`, command allocators, argument tables, and residency sets, with three frames in flight. The render thread waits for a free frame slot instead of dropping frames.
 - **Shaders.** The shaders in `Sources/DEChartEngine/Shaders/` ship as source and are compiled at runtime with Metal Shading Language 4.0, so the package builds without Xcode's optional Metal Toolchain download.
 
 ## Demo app
@@ -181,10 +181,18 @@ Launch arguments, useful for recording:
 | `--panel-section top\|line\|glow\|grid` | Open the panel scrolled to a section |
 | `--no-panel` | Keep the panel closed during the showcase |
 | `--window <W>x<H>` | Set the window size (macOS) |
+| `--perf` | Show the performance HUD and log frame timing every two seconds (HUD also **Demo > Performance HUD**, ⌘⇧P) |
+| `--front` | Float the window above others without taking focus, so timing isn't measured on an occluded window (macOS) |
 | `--showcase` | Run the scripted feature tour on replay data (also **Demo > Run Showcase**, ⌘R) |
 | `--clean` | Hide controls and labels (⌘⇧H) |
 | `--captions` | Show captions during the showcase |
 | `--render-showcase <dir>` | Render the chart offscreen to PNG frames (no panel or labels), then quit |
+
+## Performance
+
+`ChartPerfMonitor.shared` is built-in frame instrumentation, off by default. When enabled (`isEnabled`, or the demo's `--perf` / ⌘⇧P) it reports every half second: fps against the display's target, frame interval (avg, p99, worst, from drawable presentation times), CPU per frame split into prepare (data sync, uniforms, grid) and encode, SwiftUI update time, drawable wait, start-to-present latency, and GPU time per command buffer (Metal 4 commit feedback). `ChartPerfHUD()` shows it as an overlay, and `logsToConsole` prints a line every two seconds.
+
+The renderer always emits signpost intervals (Frame, Prepare, Encode, DrawableWait, Update) under Points of Interest in subsystem `com.darklyenergized.dechart`, so Instruments' Metal System Trace lines up with these phases.
 
 ## Tests
 
@@ -194,7 +202,7 @@ xcodebuild -scheme DEChartEngine -destination 'platform=macOS' test
 (cd Demo && xcodegen generate && xcodebuild -scheme DEChart -destination 'platform=macOS' test)
 ```
 
-The engine tests cover viewport math, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, glow, and the grid. The demo tests cover the showcase timeline and launch options.
+The engine tests cover viewport math, the min/max index and incremental GPU uploads, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, glow, and the grid. The demo tests cover the showcase timeline and launch options.
 
 ## Versioning
 

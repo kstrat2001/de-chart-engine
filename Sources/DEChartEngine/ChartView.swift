@@ -1,4 +1,5 @@
 import MetalKit
+import QuartzCore
 import SwiftUI
 
 /// SwiftUI chart backed by a Metal view: candles, a line series, or both, with line effects.
@@ -77,7 +78,13 @@ public struct ChartView: View {
                 .onTapGesture(count: 2) {
                     resetToLive()
                 }
-                .overlay { axisLabels(size: geo.size) }
+                .overlay {
+                    // Equatable, so effect changes other than the grid toggle don't rebuild the labels.
+                    AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                               showsPrice: style.showsPriceLabels,
+                               showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
+                        .equatable()
+                }
         }
     }
 
@@ -93,15 +100,24 @@ public struct ChartView: View {
     private func resetToLive() {
         viewport = ChartViewport(visibleCount: viewport.visibleCount)
     }
+}
 
-    /// Price labels on the right edge and time labels along the bottom, placed from the same
-    /// ticks the renderer uses for the grid.
-    @ViewBuilder
-    private func axisLabels(size: CGSize) -> some View {
+/// Price labels on the right edge and time labels along the bottom, placed from the same
+/// ticks the renderer uses for the grid.
+struct AxisLabels: View, Equatable {
+    let candles: [ChartCandle]
+    let lineValues: [Double]?
+    let series: ChartSeries
+    let viewport: ChartViewport
+    let size: CGSize
+    let showsPrice: Bool
+    let showsTime: Bool
+
+    var body: some View {
         if let axes = GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size) {
-            let showsTime = style.showsTimeLabels && effects.isEnabled("grid") && axes.time != nil
+            let showsTime = showsTime && axes.time != nil
             ZStack(alignment: .topLeading) {
-                if style.showsPriceLabels {
+                if showsPrice {
                     ForEach(axes.price.ticks, id: \.value) { tick in
                         let y = size.height * (1 - axes.yFraction(tick.value))
                         if y > 8 && y < size.height - (showsTime ? 24 : 8) {
@@ -140,6 +156,13 @@ struct ChartContent {
     var style: ChartStyle
 
     @MainActor func apply(to renderer: ChartRenderer, viewport: ChartViewport) {
+        let recorder = ChartPerfMonitor.recorder
+        let start = CACurrentMediaTime()
+        let interval = ChartPerfMonitor.signposter.beginInterval("Update")
+        defer {
+            ChartPerfMonitor.signposter.endInterval("Update", interval)
+            if recorder.isEnabled { recorder.update(CACurrentMediaTime() - start) }
+        }
         if renderer.candles != candles { renderer.candles = candles }
         if renderer.lineValues != lineValues { renderer.lineValues = lineValues }
         renderer.series = series
@@ -152,11 +175,58 @@ struct ChartContent {
 #if os(macOS)
 import AppKit
 
-final class ChartMTKView: MTKView {
+/// A layer-backed view whose CAMetalLayer the renderer draws into from its display-link thread.
+final class ChartLayerView: NSView {
+    let renderer: ChartRenderer
     var onScroll: ((CGFloat, CGFloat, CGFloat) -> Void)?
+    private let metalLayer = CAMetalLayer()
+
+    init(renderer: ChartRenderer) {
+        self.renderer = renderer
+        super.init(frame: .zero)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func makeBackingLayer() -> CALayer { metalLayer }
 
     override func scrollWheel(with event: NSEvent) {
         onScroll?(event.scrollingDeltaX, event.scrollingDeltaY, bounds.width)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateDisplayLink()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableSize()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateDrawableSize()
+    }
+
+    private var scale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
+
+    private func updateDrawableSize() {
+        metalLayer.contentsScale = scale
+        let size = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
+        renderer.setScale(scale)
+    }
+
+    private func updateDisplayLink() {
+        if let window {
+            updateDrawableSize()
+            renderer.startDisplayLink(layer: metalLayer, scale: scale, maximumFPS: window.screen?.maximumFramesPerSecond ?? 120)
+        } else {
+            renderer.stopDisplayLink()
+        }
     }
 }
 
@@ -167,18 +237,21 @@ struct MetalChartRepresentable: NSViewRepresentable {
 
     func makeCoordinator() -> ChartRenderer { ChartRenderer() }
 
-    func makeNSView(context: Context) -> ChartMTKView {
-        let view = ChartMTKView(frame: .zero, device: nil)
-        context.coordinator.attach(to: view)
+    func makeNSView(context: Context) -> ChartLayerView {
+        let view = ChartLayerView(renderer: context.coordinator)
         apply(to: view, renderer: context.coordinator)
         return view
     }
 
-    func updateNSView(_ view: ChartMTKView, context: Context) {
+    func updateNSView(_ view: ChartLayerView, context: Context) {
         apply(to: view, renderer: context.coordinator)
     }
 
-    private func apply(to view: ChartMTKView, renderer: ChartRenderer) {
+    static func dismantleNSView(_ view: ChartLayerView, coordinator: ChartRenderer) {
+        coordinator.stopDisplayLink()
+    }
+
+    private func apply(to view: ChartLayerView, renderer: ChartRenderer) {
         content.apply(to: renderer, viewport: viewport)
         let binding = $viewport
         let count = count
@@ -196,6 +269,45 @@ struct MetalChartRepresentable: NSViewRepresentable {
 #else
 import UIKit
 
+/// A view whose CAMetalLayer the renderer draws into from its display-link thread.
+final class ChartLayerView: UIView {
+    let renderer: ChartRenderer
+
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+
+    init(renderer: ChartRenderer) {
+        self.renderer = renderer
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    private var scale: CGFloat { window?.screen.scale ?? traitCollection.displayScale }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateDrawableSize()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if let window {
+            updateDrawableSize()
+            renderer.startDisplayLink(layer: metalLayer, scale: scale, maximumFPS: window.screen.maximumFramesPerSecond)
+        } else {
+            renderer.stopDisplayLink()
+        }
+    }
+
+    private func updateDrawableSize() {
+        metalLayer.contentsScale = scale
+        let size = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
+        renderer.setScale(scale)
+    }
+}
+
 struct MetalChartRepresentable: UIViewRepresentable {
     var content: ChartContent
     @Binding var viewport: ChartViewport
@@ -203,15 +315,18 @@ struct MetalChartRepresentable: UIViewRepresentable {
 
     func makeCoordinator() -> ChartRenderer { ChartRenderer() }
 
-    func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: nil)
-        context.coordinator.attach(to: view)
+    func makeUIView(context: Context) -> ChartLayerView {
+        let view = ChartLayerView(renderer: context.coordinator)
         updateUIView(view, context: context)
         return view
     }
 
-    func updateUIView(_ view: MTKView, context: Context) {
+    func updateUIView(_ view: ChartLayerView, context: Context) {
         content.apply(to: context.coordinator, viewport: viewport)
+    }
+
+    static func dismantleUIView(_ view: ChartLayerView, coordinator: ChartRenderer) {
+        coordinator.stopDisplayLink()
     }
 }
 #endif

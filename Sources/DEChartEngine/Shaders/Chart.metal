@@ -5,8 +5,11 @@ using namespace metal;
 #error "DEChartEngine targets Metal Shading Language 4.0 or newer"
 #endif
 
-// Layouts must match ChartUniforms / CandleInstance / LineUniforms in RenderTypes.swift.
-// All positions are in drawable pixels with the origin at the bottom left.
+// Layouts must match ChartUniforms / LineUniforms in RenderTypes.swift.
+// Data stays in GPU buffers in data space: candles as float4 (open, high, low, close) and line
+// values as floats, relative to a base price and indexed by sample (instance or vertex id).
+// ChartUniforms is the camera: the vertex shaders map (sample, value) to drawable pixels,
+// origin bottom left.
 
 struct ChartUniforms {
     float2 viewportSize;
@@ -16,17 +19,12 @@ struct ChartUniforms {
     float yHi;
     float bodyFraction;
     float wickWidthPx;
+    int xOrigin;          // first visible sample; x values are relative to it
+    float pad;
     float4 upColor;
     float4 downColor;
 };
 
-struct CandleInstance {
-    float index;
-    float open;
-    float high;
-    float low;
-    float close;
-};
 
 struct LineUniforms {
     float4 lineColor;     // straight alpha
@@ -51,6 +49,12 @@ static inline float4 toClip(float2 px, float2 size) {
     return float4(px / size * 2.0 - 1.0, 0.0, 1.0);
 }
 
+static inline float2 dataToPx(int index, float value, constant ChartUniforms &u) {
+    float x = (float(index - u.xOrigin) + 0.5 - u.xLo) * u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
+    float y = (value - u.yLo) * u.viewportSize.y / max(u.yHi - u.yLo, 1e-9);
+    return float2(x, y);
+}
+
 static inline float2 quadCorner(uint vid) {
     uint c = vid % 6;
     return float2((c == 1 || c == 3 || c == 4) ? 1.0 : 0.0,
@@ -67,34 +71,34 @@ struct CandleVertexOut {
 vertex CandleVertexOut candle_vertex(uint vid [[vertex_id]],
                                      uint iid [[instance_id]],
                                      constant ChartUniforms &u [[buffer(0)]],
-                                     const device CandleInstance *candles [[buffer(1)]])
+                                     const device float4 *candles [[buffer(1)]])
 {
-    CandleInstance c = candles[iid];
+    float4 c = candles[iid]; // open, high, low, close; iid includes the base instance (first visible)
     uint part = vid / 6;
     float2 q = quadCorner(vid);
 
     float pxPerCandle = u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
     float pxPerPrice = u.viewportSize.y / max(u.yHi - u.yLo, 1e-9);
-    float cx = (c.index + 0.5 - u.xLo) * pxPerCandle;
+    float cx = (float(int(iid) - u.xOrigin) + 0.5 - u.xLo) * pxPerCandle;
 
     float halfW;
     float p0;
     float p1;
     if (part == 0) {
         halfW = u.wickWidthPx * 0.5;
-        p0 = c.low;
-        p1 = c.high;
+        p0 = c.z;
+        p1 = c.y;
     } else {
         halfW = max(0.5, pxPerCandle * u.bodyFraction * 0.5);
-        p0 = min(c.open, c.close);
-        p1 = max(c.open, c.close);
+        p0 = min(c.x, c.w);
+        p1 = max(c.x, c.w);
     }
     float y0 = (p0 - u.yLo) * pxPerPrice;
     float y1 = max((p1 - u.yLo) * pxPerPrice, y0 + 1.0); // doji stays visible
 
     CandleVertexOut out;
     out.position = toClip(float2(cx - halfW + q.x * 2.0 * halfW, mix(y0, y1, q.y)), u.viewportSize);
-    float4 color = (c.close >= c.open) ? u.upColor : u.downColor;
+    float4 color = (c.w >= c.x) ? u.upColor : u.downColor;
     out.color = float4(color.rgb * color.a, color.a);
     return out;
 }
@@ -148,10 +152,12 @@ struct FillOut {
 };
 
 vertex FillOut fill_vertex(uint vid [[vertex_id]],
-                           const device float2 *points [[buffer(2)]],
+                           constant ChartUniforms &u [[buffer(0)]],
+                           const device float *values [[buffer(2)]],
                            constant LineUniforms &lu [[buffer(3)]])
 {
-    float2 p = points[vid / 2];
+    uint i = vid / 2; // vid includes vertexStart (2 x first point)
+    float2 p = dataToPx(int(i), values[i], u);
     bool top = (vid % 2) == 0;
     FillOut out;
     out.position = toClip(top ? p : float2(p.x, 0.0), lu.viewportSize);
@@ -184,11 +190,13 @@ struct LineOut {
 
 vertex LineOut line_vertex(uint vid [[vertex_id]],
                            uint iid [[instance_id]],
-                           const device float2 *points [[buffer(2)]],
+                           constant ChartUniforms &u [[buffer(0)]],
+                           const device float *values [[buffer(2)]],
                            constant LineUniforms &lu [[buffer(3)]])
 {
-    float2 a = points[iid];
-    float2 b = points[iid + 1];
+    // Transform both ends with the camera, then expand the capsule in screen space so width and glow stay in pixels.
+    float2 a = dataToPx(int(iid), values[iid], u);
+    float2 b = dataToPx(int(iid) + 1, values[iid + 1], u);
     float2 d = b - a;
     float len = length(d);
     float2 dir = len > 1e-4 ? d / len : float2(1.0, 0.0);
