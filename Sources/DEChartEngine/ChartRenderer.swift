@@ -105,7 +105,12 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     /// Renders the current state offscreen and returns the image. Blocks until the GPU finishes.
     /// time drives animated effects such as the glow pulse.
     public func snapshot(width: Int, height: Int, scale: Float = 2, time: Float = 0) -> CGImage? {
-        core.snapshot(width: width, height: height, scale: scale, time: time)
+        core.snapshot(width: width, height: height, scale: scale, time: time, animated: false)
+    }
+
+    /// Like snapshot, but runs the live-candle animation clock as an on-screen frame would. For tests.
+    func animatedSnapshot(width: Int, height: Int, scale: Float = 2, time: Float = 0) -> CGImage? {
+        core.snapshot(width: width, height: height, scale: scale, time: time, animated: true)
     }
 }
 
@@ -390,7 +395,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let state = inputs.withLock { $0 }
         var timing = Timing()
         let rendered = render(to: drawable.texture, state: state, scale: state.scale,
-                              time: Float(t1 - startTime), drawable: drawable, timing: &timing,
+                              time: Float(t1 - startTime), drawable: drawable, animated: true, timing: &timing,
                               presentHook: perfOn ? { recorder.trackPresent(drawable, acquiredAt: t0) } : nil)
         renderLock.unlock()
 
@@ -410,7 +415,7 @@ final class ChartRenderCore: @unchecked Sendable {
         }
     }
 
-    func snapshot(width: Int, height: Int, scale: Float, time: Float) -> CGImage? {
+    func snapshot(width: Int, height: Int, scale: Float, time: Float, animated: Bool) -> CGImage? {
         renderLock.lock()
         defer { renderLock.unlock() }
         guard isReady, let device, let frameEvent, width > 0, height > 0 else { return nil }
@@ -429,7 +434,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let target = frameNumber + 1
         var timing = Timing()
         let state = inputs.withLock { $0 }
-        guard render(to: texture, state: state, scale: scale, time: time, drawable: nil, timing: &timing, presentHook: nil),
+        guard render(to: texture, state: state, scale: scale, time: time, drawable: nil, animated: animated, timing: &timing, presentHook: nil),
               frameNumber == target, frameEvent.wait(untilSignaledValue: target, timeoutMS: 10_000) else { return nil }
 
         let bytesPerRow = width * 4
@@ -769,7 +774,7 @@ final class ChartRenderCore: @unchecked Sendable {
 
     /// Must be called with renderLock held.
     private func render(to texture: any MTLTexture, state: RenderInputs, scale: Float, time: Float,
-                        drawable: (any CAMetalDrawable)?, timing: inout Timing, presentHook: (() -> Void)?) -> Bool {
+                        drawable: (any CAMetalDrawable)?, animated: Bool, timing: inout Timing, presentHook: (() -> Void)?) -> Bool {
         guard let queue, let pipelines, let frameEvent,
               let layer = layer(width: texture.width, height: texture.height) else { return false }
         let recorder = ChartPerfMonitor.recorder
@@ -788,7 +793,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let size = CGSize(width: texture.width, height: texture.height)
         let tPrepare = CACurrentMediaTime()
         let prepareInterval = signposter.beginInterval("Prepare")
-        let frame = prepareFrame(slot: slot, state: state, size: size, scale: scale, time: time, animate: drawable != nil)
+        let frame = prepareFrame(slot: slot, state: state, size: size, scale: scale, time: time, animate: animated)
         signposter.endInterval("Prepare", prepareInterval)
         let tEncode = CACurrentMediaTime()
         timing.prepare = tEncode - tPrepare

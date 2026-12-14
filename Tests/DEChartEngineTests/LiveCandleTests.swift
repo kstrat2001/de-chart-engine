@@ -186,4 +186,46 @@ import simd
         state.set(s)
         #expect(state.text == "1,234.568")
     }
+
+    @Test func theFormingCandleEasesOnTheRenderClock() async throws {
+        let renderer = ChartRenderer()
+        try #require(renderer.isReady, "renderer setup failed: \(renderer.setupError ?? "?")")
+        var candles = ChartRendererTests.candles
+        renderer.candles = candles
+        renderer.viewport = ChartViewport(visibleCount: 45)
+        let state = ChartLiveState()
+        renderer.liveState = state
+        var effects = ChartEffects.standard
+        effects.set(.float(0.4), "live", "smoothing")
+        effects.set(.float(0), "live", "pulse")
+        renderer.effects = effects
+
+        _ = try #require(renderer.animatedSnapshot(width: 300, height: 150))
+        let before = state.snapshot.yFraction
+        // The last candle's close moves up within its range: the label and line start from the old price.
+        candles[candles.count - 1].close = 141.6
+        renderer.candles = candles
+        try await Task.sleep(for: .milliseconds(30))
+        let earlyImage = try #require(renderer.animatedSnapshot(width: 300, height: 150))
+        let early = state.snapshot
+        // A frame never advances the animation by more than 0.1 s, so give it a few.
+        for _ in 0..<20 {
+            try await Task.sleep(for: .milliseconds(100))
+            _ = try #require(renderer.animatedSnapshot(width: 300, height: 150))
+        }
+        let settledImage = try #require(renderer.animatedSnapshot(width: 300, height: 150))
+        let settled = state.snapshot
+        #expect(early.yFraction > before)
+        #expect(early.yFraction < settled.yFraction)             // on its way, not there yet
+        #expect(settled.price == 141.6)
+        #expect(settled.isUp)
+        // A plain snapshot shows the targets at once.
+        let plainImage = try #require(renderer.snapshot(width: 300, height: 150))
+        #expect(abs(state.snapshot.yFraction - settled.yFraction) < 1e-6)
+        // The drawn candle follows the same easing: mid-way it differs from the final picture, settled it is identical.
+        let early_ = try ChartRendererTests.pixels(earlyImage), settled_ = try ChartRendererTests.pixels(settledImage)
+        let plain_ = try ChartRendererTests.pixels(plainImage)
+        #expect(early_ != plain_)
+        #expect(settled_ == plain_)
+    }
 }
