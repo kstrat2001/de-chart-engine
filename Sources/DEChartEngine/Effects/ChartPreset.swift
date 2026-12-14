@@ -78,8 +78,8 @@ extension ChartPreset {
 
     public static let synthwave = make("Synthwave", series: .candlesAndLine, [
         "line": ["width": .float(2.5), "color": .color([1.0, 0.35, 0.85, 1]), "fill": .toggle(false)],
-        "glow": ["intensity": .float(2.0), "radius": .float(26), "falloff": .float(0.9),
-                 "color": .color([0.75, 0.2, 1.0, 1]), "coreHeat": .float(0.7), "pulseSpeed": .float(1.2), "pulseAmount": .float(0.5)],
+        "glow": ["intensity": .float(0.8), "radius": .float(16), "falloff": .float(1.8),
+                 "color": .color([0.75, 0.2, 1.0, 1]), "coreHeat": .float(0.4), "pulseSpeed": .float(1.0), "pulseAmount": .float(0.4)],
     ])
 
     public static let minimal = make("Minimal", series: .line, glowOn: false, [

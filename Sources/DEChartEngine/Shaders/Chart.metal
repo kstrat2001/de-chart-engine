@@ -108,7 +108,7 @@ fragment float4 candle_fragment(CandleVertexOut in [[stage_in]])
 
 struct FillOut {
     float4 position [[position]];
-    float t;
+    float y; // px above the bottom edge
 };
 
 vertex FillOut fill_vertex(uint vid [[vertex_id]],
@@ -119,13 +119,15 @@ vertex FillOut fill_vertex(uint vid [[vertex_id]],
     bool top = (vid % 2) == 0;
     FillOut out;
     out.position = toClip(top ? p : float2(p.x, 0.0), lu.viewportSize);
-    out.t = top ? 1.0 : 0.0;
+    out.y = top ? p.y : 0.0;
     return out;
 }
 
 fragment float4 fill_fragment(FillOut in [[stage_in]], constant LineUniforms &lu [[buffer(3)]])
 {
-    float a = mix(lu.fillBottomAlpha, lu.fillTopAlpha, in.t) * lu.fillColor.a;
+    // Gradient in screen space (not per column), so it stays smooth across segments.
+    float t = saturate(in.y / max(lu.viewportSize.y * 0.9, 1.0));
+    float a = mix(lu.fillBottomAlpha, lu.fillTopAlpha, t) * lu.fillColor.a;
     return float4(lu.fillColor.rgb * a, a);
 }
 
