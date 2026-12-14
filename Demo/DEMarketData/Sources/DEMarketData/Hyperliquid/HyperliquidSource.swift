@@ -10,11 +10,14 @@ public struct HyperliquidSource: MarketDataSource {
     public let session: URLSession
     /// How many candles of history to request before switching to live updates.
     public let historyCount: Int
+    /// Update the forming candle from the trades stream between candle messages (see `LiveCandleBuilder`).
+    public let usesTrades: Bool
 
-    public init(baseURL: URL = HyperliquidSource.mainnet, session: URLSession = .shared, historyCount: Int = 500) {
+    public init(baseURL: URL = HyperliquidSource.mainnet, session: URLSession = .shared, historyCount: Int = 500, usesTrades: Bool = true) {
         self.baseURL = baseURL
         self.session = session
         self.historyCount = historyCount
+        self.usesTrades = usesTrades
     }
 
     var websocketURL: URL {
@@ -30,15 +33,50 @@ public struct HyperliquidSource: MarketDataSource {
         try HyperliquidParser.symbols(fromMeta: try await info(["type": "meta"]))
     }
 
+    /// History, then live updates. The forming candle also moves with every trade (coalesced to about a frame),
+    /// rolls over at the interval boundary on its own, and is replaced whenever the exchange sends the candle.
     public func candles(_ symbol: MarketSymbol, interval: Interval) -> AsyncThrowingStream<Candle, Error> {
-        stream { continuation in
+        let usesTrades = usesTrades
+        return stream { continuation in
+            let merger = LiveCandleMerger(interval: interval) { continuation.yield($0) }
             for candle in try await candleSnapshot(symbol, interval: interval) {
-                continuation.yield(candle)
+                merger.apply(candle: candle)
             }
-            try await subscribe(["type": "candle", "coin": symbol.id, "interval": interval.rawValue]) { message in
-                if case .candles(let candles) = message {
-                    for candle in candles { continuation.yield(candle) }
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                group.addTask {
+                    try await subscribe(["type": "candle", "coin": symbol.id, "interval": interval.rawValue]) { message in
+                        if case .candles(let candles) = message {
+                            for candle in candles { merger.apply(candle: candle) }
+                        }
+                    }
                 }
+                if usesTrades {
+                    // Trades only refine the candle, so a trades failure retries quietly instead of ending the stream.
+                    group.addTask {
+                        var attempt = 0
+                        while !Task.isCancelled {
+                            do {
+                                try await subscribe(["type": "trades", "coin": symbol.id]) { message in
+                                    if case .trades(let trades) = message {
+                                        attempt = 0
+                                        for trade in trades { merger.apply(trade: trade) }
+                                    }
+                                }
+                            } catch {}
+                            attempt += 1
+                            try? await Task.sleep(for: .seconds(min(30, 1 << min(attempt, 5))))
+                        }
+                    }
+                    group.addTask {
+                        while !Task.isCancelled {
+                            let wait = merger.secondsUntilRoll() ?? 1
+                            try await Task.sleep(for: .seconds(min(max(wait + 0.01, 0.05), 1)))
+                            merger.roll()
+                        }
+                    }
+                }
+                _ = try await group.next()
+                group.cancelAll()
             }
         }
     }

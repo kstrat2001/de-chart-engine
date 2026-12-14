@@ -53,6 +53,12 @@ final class Showcase {
                 e.set(.color([0.62 - 0.3 * wave(p), 0.70 + 0.1 * wave(p), 0.82, 1]), "grid", "color")
                 e.set(.toggle(p > 0.55), "grid", "dashed")
             },
+            Step(caption: "Live candle", duration: 8, series: .candles, look: with(.classic) { $0.set(.float(0.25), "live", "smoothing") },
+                 visibleCount: 48, section: "live") { e, p in
+                // Slow easing at first, so the candle visibly grows and shrinks with each tick, then a fast, pulsing one.
+                e.set(.float(0.45 - 0.37 * wave(p)), "live", "smoothing")
+                e.set(.float(p > 0.5 ? 0.6 : 0), "live", "pulse")
+            },
             Step(caption: "Line over candles", duration: 5, series: .candlesAndLine,
                  look: with(.classic) { $0.setEnabled(false, "glow"); $0.set(.toggle(false), "line", "fill") }, visibleCount: 100, section: "line"),
             Step(caption: "Antialiased line", duration: 4, series: .line, look: ChartPreset.minimal.effects, visibleCount: 160, section: "line"),

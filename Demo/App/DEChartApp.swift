@@ -48,7 +48,7 @@ struct DEChartApp: App {
 ///     --preset <name>          one of the built-in presets
 ///     --effects                open the effects panel (the showcase slides it open by itself)
 ///     --no-panel               keep the panel closed during the showcase
-///     --panel-section <id>     scroll the panel to a section: top, line, glow or grid
+///     --panel-section <id>     scroll the panel to a section: top, line, live, glow or grid
 ///     --window <W>x<H>         set the window content size (macOS)
 ///     --showcase               run the scripted tour (uses replay data)
 ///     --clean                  hide controls for clean capture
@@ -123,7 +123,7 @@ enum AppEnvironment {
     nonisolated static func makeSource(_ kind: DataSourceKind) -> any MarketDataSource {
         switch kind {
         case .live: HyperliquidSource()
-        case .replay: ReplaySource.synthetic(count: 1_200, seed: 7, speed: 60, historyCount: 500)
+        case .replay: ReplaySource.synthetic(count: 1_200, seed: 7, speed: 60, historyCount: 500, ticksPerCandle: 40)
         }
     }
 }

@@ -36,7 +36,7 @@ import Testing
             if let section = look.focusSection, seen.last != section { seen.append(section) }
             t += 0.5
         }
-        #expect(Set(seen) == Set(["top", "grid", "line", "glow"]))
+        #expect(Set(seen) == Set(["top", "grid", "live", "line", "glow"]))
         // Preset steps show the preset name in the panel; the rest read as custom.
         Showcase.apply(at: Showcase.steps.prefix { $0.caption != "Presets: Ember" }.reduce(0) { $0 + $1.duration } + 3, to: look)
         #expect(look.presetName == "Ember")

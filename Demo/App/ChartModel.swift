@@ -18,13 +18,7 @@ final class ChartModel {
     var interval: Interval = .m1 {
         didSet { if interval != oldValue { restart() } }
     }
-    private(set) var candles: [Candle] = [] {
-        didSet {
-            chartCandles = candles.map {
-                ChartCandle(time: $0.openTime, open: $0.open, high: $0.high, low: $0.low, close: $0.close, volume: $0.volume)
-            }
-        }
-    }
+    private(set) var candles: [Candle] = []
     private(set) var chartCandles: [ChartCandle] = []
     private(set) var status = "Idle"
 
@@ -33,6 +27,10 @@ final class ChartModel {
     /// `candles` is published from it at most every 50 ms so SwiftUI doesn't re-render per candle.
     @ObservationIgnored private var working: [Candle] = []
     @ObservationIgnored private var publishScheduled = false
+    @ObservationIgnored private var lastPublish = ContinuousClock.now
+    /// Lowest index of `working` changed since the last publish.
+    @ObservationIgnored private var dirtyFrom = 0
+    private static let publishInterval = Duration.milliseconds(16)
     @ObservationIgnored private var generation = 0
     private static let maxCandles = 5_000
     private var streamTask: Task<Void, Never>?
@@ -59,7 +57,9 @@ final class ChartModel {
         generation += 1
         let generation = generation
         candles = []
+        chartCandles = []
         working = []
+        dirtyFrom = 0
         let source = source
         let symbol = symbol
         let interval = interval
@@ -107,30 +107,53 @@ final class ChartModel {
     private func schedulePublish() {
         guard !publishScheduled else { return }
         publishScheduled = true
+        let wait = max(.zero, Self.publishInterval - (ContinuousClock.now - lastPublish))
         Task { [weak self] in
-            try? await Task.sleep(for: .milliseconds(50))
-            guard let self else { return }
-            self.publishScheduled = false
-            self.candles = self.working
+            if wait > .zero { try? await Task.sleep(for: wait) }
+            self?.publish()
         }
+    }
+
+    /// Publishes `working` at most once per frame; only the changed tail is converted for the chart.
+    private func publish() {
+        publishScheduled = false
+        lastPublish = .now
+        let from = min(dirtyFrom, chartCandles.count, working.count)
+        dirtyFrom = working.count
+        candles = working
+        chartCandles.removeSubrange(from...)
+        chartCandles.append(contentsOf: working[from...].map {
+            ChartCandle(time: $0.openTime, open: $0.open, high: $0.high, low: $0.low, close: $0.close, volume: $0.volume)
+        })
     }
 
     private func merge(_ candle: Candle) {
         if let last = working.last {
             if candle.openTime == last.openTime {
                 working[working.count - 1] = candle
+                dirtyFrom = min(dirtyFrom, working.count - 1)
                 return
             }
             if candle.openTime < last.openTime {
                 if let i = working.lastIndex(where: { $0.openTime <= candle.openTime }) {
-                    if working[i].openTime == candle.openTime { working[i] = candle } else { working.insert(candle, at: i + 1) }
+                    if working[i].openTime == candle.openTime {
+                        working[i] = candle
+                        dirtyFrom = min(dirtyFrom, i)
+                    } else {
+                        working.insert(candle, at: i + 1)
+                        dirtyFrom = min(dirtyFrom, i + 1)
+                    }
                 } else {
                     working.insert(candle, at: 0)
+                    dirtyFrom = 0
                 }
                 return
             }
         }
         working.append(candle)
-        if working.count > Self.maxCandles { working.removeFirst(working.count - Self.maxCandles) }
+        if working.count > Self.maxCandles {
+            working.removeFirst(working.count - Self.maxCandles)
+            dirtyFrom = 0
+        }
     }
 }
