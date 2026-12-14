@@ -1,0 +1,59 @@
+import DEChartEngine
+import Foundation
+import Observation
+
+/// Everything about how the chart looks: series, effect settings, viewport and capture options.
+@Observable
+@MainActor
+final class LookModel {
+    var series: ChartSeries
+    var effects: ChartEffects
+    var presetName: String?
+    var viewport = ChartViewport(visibleCount: 140)
+    var showsEffectsPanel: Bool
+    /// Hides the toolbar, panel and price labels for clean screen capture.
+    var cleanCapture: Bool
+    var showsCaptions: Bool
+    var caption: String?
+    /// Presets loaded from files during this session.
+    var customPresets: [ChartPreset] = []
+
+    init(launch: LaunchOptions) {
+        let preset = launch.preset ?? .classic
+        series = launch.series ?? preset.series ?? .candles
+        effects = preset.effects
+        presetName = preset.name
+        showsEffectsPanel = launch.showsEffects
+        cleanCapture = launch.clean
+        showsCaptions = launch.captions
+    }
+
+    var allPresets: [ChartPreset] { ChartPreset.builtIn + customPresets }
+
+    var style: ChartStyle {
+        var style = ChartStyle()
+        style.showsPriceLabels = !cleanCapture
+        return style
+    }
+
+    func apply(_ preset: ChartPreset) {
+        effects = preset.effects
+        if let series = preset.series { self.series = series }
+        presetName = preset.name
+    }
+
+    func currentPreset(named name: String) -> ChartPreset {
+        ChartPreset(name: name, series: series, effects: effects)
+    }
+
+    func load(_ preset: ChartPreset) {
+        customPresets.removeAll { $0.name == preset.name }
+        customPresets.append(preset)
+        apply(preset)
+    }
+
+    /// Marks the look as edited (no longer exactly a named preset).
+    func edited() {
+        presetName = nil
+    }
+}
