@@ -6,17 +6,35 @@ import SwiftUI
 public struct ChartView: View {
     private let candles: [ChartCandle]
     private let style: ChartStyle
-    @State private var viewport = ChartViewport()
+    @State private var internalViewport = ChartViewport()
     @State private var gestureStart: ChartViewport?
 
+    private let externalViewport: Binding<ChartViewport>?
+
+    /// Creates a chart whose pan/zoom state is kept inside the view.
     public init(candles: [ChartCandle], style: ChartStyle = ChartStyle()) {
         self.candles = candles
         self.style = style
+        self.externalViewport = nil
+    }
+
+    /// Creates a chart whose pan/zoom state is stored in `viewport`, so the caller can read or change it.
+    public init(candles: [ChartCandle], viewport: Binding<ChartViewport>, style: ChartStyle = ChartStyle()) {
+        self.candles = candles
+        self.style = style
+        self.externalViewport = viewport
+    }
+
+    private var viewport: ChartViewport {
+        get { externalViewport?.wrappedValue ?? internalViewport }
+        nonmutating set {
+            if let externalViewport { externalViewport.wrappedValue = newValue } else { internalViewport = newValue }
+        }
     }
 
     public var body: some View {
         GeometryReader { geo in
-            MetalChartRepresentable(candles: candles, viewport: $viewport, style: style)
+            MetalChartRepresentable(candles: candles, viewport: viewportBinding, style: style)
                 .gesture(
                     DragGesture(minimumDistance: 2)
                         .onChanged { value in
@@ -41,10 +59,19 @@ public struct ChartView: View {
                         .onEnded { _ in gestureStart = nil }
                 )
                 .onTapGesture(count: 2) {
-                    viewport = ChartViewport(visibleCount: viewport.visibleCount)
+                    resetToLive()
                 }
                 .overlay(alignment: .trailing) { priceAxis }
         }
+    }
+
+    private var viewportBinding: Binding<ChartViewport> {
+        Binding(get: { viewport }, set: { viewport = $0 })
+    }
+
+    /// Jumps back to following the newest candle, keeping the current zoom.
+    private func resetToLive() {
+        viewport = ChartViewport(visibleCount: viewport.visibleCount)
     }
 
     @ViewBuilder
