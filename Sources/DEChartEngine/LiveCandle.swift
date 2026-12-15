@@ -96,9 +96,44 @@ public final class ChartLiveState: @unchecked Sendable {
         return snapshotValue
     }
 
+    // Observers (SwiftUI overlays) are told on the main queue only when the snapshot changes, so an idle
+    // chart causes no per-frame main-thread work. At most one notification is queued at a time.
+    private var observers: [UUID: @MainActor @Sendable () -> Void] = [:]
+    private var notificationPending = false
+
     func set(_ value: Snapshot) {
-        lock.lock(); defer { lock.unlock() }
+        lock.lock()
+        let changed = snapshotValue != value
         snapshotValue = value
+        let notify = changed && !notificationPending && !observers.isEmpty
+        if notify { notificationPending = true }
+        lock.unlock()
+        guard notify else { return }
+        DispatchQueue.main.async { [self] in
+            lock.lock()
+            notificationPending = false
+            let callbacks = Array(observers.values)
+            lock.unlock()
+            MainActor.assumeIsolated { for callback in callbacks { callback() } }
+        }
+    }
+
+    /// Calls handler on the main actor whenever the snapshot changes. Returns a token for removeObserver(_:).
+    @MainActor
+    func addObserver(_ handler: @escaping @MainActor @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        lock.lock(); observers[id] = handler; lock.unlock()
+        return id
+    }
+
+    @MainActor
+    func removeObserver(_ id: UUID) {
+        lock.lock(); observers[id] = nil; lock.unlock()
+    }
+
+    var observerCount: Int {
+        lock.lock(); defer { lock.unlock() }
+        return observers.count
     }
 
     /// The price as text, formatted once per change.

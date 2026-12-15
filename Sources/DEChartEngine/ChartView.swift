@@ -11,7 +11,9 @@ public struct ChartView: View {
     private let effects: ChartEffects
     private let style: ChartStyle
     @State private var internalViewport = ChartViewport()
-    @State private var gestureStart: ChartViewport?
+    // Each gesture keeps its own anchor, so ending one while the other is still active doesn't re-anchor it.
+    @State private var dragStart: ChartViewport?
+    @State private var magnifyStart: ChartViewport?
     @State private var liveState = ChartLiveState()
     private let externalViewport: Binding<ChartViewport>?
 
@@ -56,25 +58,25 @@ public struct ChartView: View {
                 .gesture(
                     DragGesture(minimumDistance: 2)
                         .onChanged { value in
-                            let start = gestureStart ?? viewport
-                            gestureStart = start
+                            let start = dragStart ?? viewport
+                            dragStart = start
                             var vp = start
                             let width = max(geo.size.width, 1)
                             vp.pan(byCandles: value.translation.width / width * vp.visibleCount, candleCount: sampleCount)
                             viewport = vp
                         }
-                        .onEnded { _ in gestureStart = nil }
+                        .onEnded { _ in dragStart = nil }
                 )
                 .simultaneousGesture(
                     MagnifyGesture()
                         .onChanged { value in
-                            let start = gestureStart ?? viewport
-                            gestureStart = start
+                            let start = magnifyStart ?? viewport
+                            magnifyStart = start
                             var vp = start
                             vp.zoom(by: value.magnification)
                             viewport = vp
                         }
-                        .onEnded { _ in gestureStart = nil }
+                        .onEnded { _ in magnifyStart = nil }
                 )
                 .onTapGesture(count: 2) {
                     resetToLive()
@@ -82,12 +84,11 @@ public struct ChartView: View {
                 .overlay {
                     // Equatable, so effect changes other than the grid toggle don't rebuild the labels.
                     if effects.isEnabled("live") && effects.float("live", "axisSmoothing") > 0 {
-                        // Follows the render thread's eased price range every frame, so labels move with the grid.
-                        TimelineView(.animation) { _ in
-                            AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                        // Follows the render thread's eased price range, redrawing only when its snapshot changes,
+                        // so labels move with the grid and an idle chart does no per-frame work.
+                        LiveAxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
                                        showsPrice: style.showsPriceLabels,
                                        showsTime: style.showsTimeLabels && effects.isEnabled("grid"), liveState: liveState)
-                        }
                     } else {
                         AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
                                    showsPrice: style.showsPriceLabels,
@@ -117,6 +118,69 @@ public struct ChartView: View {
     }
 }
 
+/// Axis labels that follow the render thread's eased price range. Redraws only when ChartLiveState reports a
+/// change (a new price, or the axis still easing), never on a timer.
+struct LiveAxisLabels: View {
+    let candles: [ChartCandle]
+    let lineValues: [Double]?
+    let series: ChartSeries
+    let viewport: ChartViewport
+    let size: CGSize
+    let showsPrice: Bool
+    let showsTime: Bool
+    let liveState: ChartLiveState
+    @State private var revision = 0
+    @State private var observer: UUID?
+    @State private var cache = AxisCache()
+
+    var body: some View {
+        let _ = revision
+        AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size,
+                   showsPrice: showsPrice, showsTime: showsTime, liveState: liveState, cache: cache)
+            .onAppear {
+                guard observer == nil else { return }
+                observer = liveState.addObserver { revision &+= 1 }
+                revision &+= 1 // pick up changes made before this view started observing
+            }
+            .onDisappear {
+                if let observer { liveState.removeObserver(observer) }
+                observer = nil
+            }
+    }
+}
+
+/// Memoizes GridAxes.make for the axis labels by its inputs.
+final class AxisCache {
+    private struct Key: Equatable {
+        var range: (Double, Double)?
+        var lo: Double
+        var hi: Double
+        var size: CGSize
+        var series: ChartSeries
+        var candles: [ChartCandle]
+        var lineValues: [Double]?
+
+        static func == (a: Key, b: Key) -> Bool {
+            a.range?.0 == b.range?.0 && a.range?.1 == b.range?.1 && a.lo == b.lo && a.hi == b.hi && a.size == b.size
+                && a.series == b.series && a.candles == b.candles && a.lineValues == b.lineValues
+        }
+    }
+    private var key: Key?
+    private var value: GridAxes?
+    private(set) var computations = 0
+
+    fileprivate func axes(range: (min: Double, max: Double)?, candles: [ChartCandle], lineValues: [Double]?, series: ChartSeries,
+                          lo: Double, hi: Double, size: CGSize, viewport: ChartViewport) -> GridAxes? {
+        let k = Key(range: range.map { ($0.min, $0.max) }, lo: lo, hi: hi, size: size, series: series, candles: candles, lineValues: lineValues)
+        if let key, key == k { return value }
+        computations += 1
+        key = k
+        value = range.map { GridAxes.make(range: $0, candles: candles, lo: lo, hi: hi, size: size) }
+            ?? GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
+        return value
+    }
+}
+
 /// Price labels on the right edge and time labels along the bottom, placed from the same
 /// ticks the renderer uses for the grid.
 struct AxisLabels: View, Equatable {
@@ -129,6 +193,8 @@ struct AxisLabels: View, Equatable {
     let showsTime: Bool
     /// When set, the labels use the price range the renderer drew (which may still be easing) instead of the target range.
     var liveState: ChartLiveState? = nil
+    /// Optional memo for the axes computation.
+    var cache: AxisCache? = nil
 
     nonisolated static func == (a: AxisLabels, b: AxisLabels) -> Bool {
         a.candles == b.candles && a.lineValues == b.lineValues && a.series == b.series && a.viewport == b.viewport
@@ -139,7 +205,13 @@ struct AxisLabels: View, Equatable {
         if let liveState, let min = liveState.snapshot.axisMin, let max = liveState.snapshot.axisMax {
             let count = Swift.max(candles.count, lineValues?.count ?? 0)
             let (lo, hi) = viewport.visibleRange(candleCount: count)
+            if let cache { return cache.axes(range: (min, max), candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi, size: size, viewport: viewport) }
             return GridAxes.make(range: (min, max), candles: candles, lo: lo, hi: hi, size: size)
+        }
+        if let cache {
+            let count = Swift.max(candles.count, lineValues?.count ?? 0)
+            let (lo, hi) = viewport.visibleRange(candleCount: count)
+            return cache.axes(range: nil, candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi, size: size, viewport: viewport)
         }
         return GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
     }
@@ -186,8 +258,13 @@ struct LastPriceLabel: View {
     let up: SIMD4<Float>
     let down: SIMD4<Float>
 
+    @State private var revision = 0
+    @State private var observer: UUID?
+
     var body: some View {
-        TimelineView(.animation) { _ in
+        // Redraws only when the render thread's snapshot changes, so an idle chart does no per-frame work.
+        let _ = revision
+        Group {
             let s = state.snapshot
             if s.isVisible {
                 let c = s.isUp ? up : down
@@ -203,6 +280,15 @@ struct LastPriceLabel: View {
             }
         }
         .allowsHitTesting(false)
+        .onAppear {
+            guard observer == nil else { return }
+            observer = state.addObserver { revision &+= 1 }
+            revision &+= 1 // pick up changes made before this view started observing
+        }
+        .onDisappear {
+            if let observer { state.removeObserver(observer) }
+            observer = nil
+        }
     }
 }
 
@@ -319,7 +405,8 @@ struct MetalChartRepresentable: NSViewRepresentable {
         view.onScroll = { dx, dy, width in
             var vp = binding.wrappedValue
             if abs(dy) > abs(dx) {
-                vp.zoom(by: 1 + Double(dy) * 0.01)
+                // Exponential, so zoom in and out are symmetric and fast downward scrolls never give a factor <= 0.
+                vp.zoom(by: exp(Double(dy) * 0.01))
             } else if width > 0 {
                 vp.pan(byCandles: Double(dx) / Double(width) * vp.visibleCount, candleCount: count)
             }
