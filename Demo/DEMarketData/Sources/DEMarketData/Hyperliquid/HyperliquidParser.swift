@@ -4,6 +4,7 @@ public enum HyperliquidError: Error, Equatable {
     case http(status: Int)
     case invalidNumber(String)
     case invalidResponse
+    case invalidSide(String)
 }
 
 /// One decoded websocket message.
@@ -74,8 +75,16 @@ public enum HyperliquidParser {
     }
 
     static func number(_ s: String) throws -> Double {
-        guard let value = Double(s) else { throw HyperliquidError.invalidNumber(s) }
+        guard let value = Double(s), value.isFinite else { throw HyperliquidError.invalidNumber(s) }
         return value
+    }
+
+    static func side(_ s: String) throws -> TradeSide {
+        switch s {
+        case "B": return .buy
+        case "A": return .sell
+        default: throw HyperliquidError.invalidSide(s)
+        }
     }
 
     static func date(_ ms: Int64) -> Date { Date(timeIntervalSince1970: Double(ms) / 1000) }
@@ -88,7 +97,7 @@ public enum HyperliquidParser {
 
     static func trade(_ r: RawTrade) throws -> Trade {
         Trade(time: date(r.time), price: try number(r.px), size: try number(r.sz),
-              side: r.side == "B" ? .buy : .sell, id: r.tid)
+              side: try side(r.side), id: r.tid)
     }
 
     static func book(_ r: RawBook) throws -> BookUpdate {

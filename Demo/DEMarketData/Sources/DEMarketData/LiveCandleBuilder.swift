@@ -81,12 +81,20 @@ public struct LiveCandleBuilder: Sendable {
     }
 }
 
-/// Thread-safe wrapper around `LiveCandleBuilder` that coalesces tick updates: however many trades arrive, the
-/// forming candle is emitted at most once per `flushDelay` (about a frame). Candle messages and rollovers are emitted at once.
+/// Thread-safe wrapper around LiveCandleBuilder that coalesces tick updates: however many trades arrive, the
+/// forming candle is emitted at most once per flushDelay (about a frame). Candle messages and rollovers are emitted at once.
+///
+/// State changes and their emissions happen in the same order (emissions are serialized), a pending flush is
+/// dropped when an authoritative candle or a rollover supersedes it, and cancel() stops pending flushes when the
+/// stream ends.
 public final class LiveCandleMerger: @unchecked Sendable {
     private let lock = NSLock()
+    /// Serializes emissions so they leave in the order the state changed.
+    private let emitLock = NSLock()
     private var builder: LiveCandleBuilder
     private var flushPending = false
+    private var flushTask: Task<Void, Never>?
+    private var cancelled = false
     private let flushDelay: Duration
     private let emit: @Sendable (Candle) -> Void
 
@@ -96,30 +104,73 @@ public final class LiveCandleMerger: @unchecked Sendable {
         self.emit = emit
     }
 
+    deinit {
+        flushTask?.cancel()
+    }
+
     public var current: Candle? { lock.withLock { builder.current } }
 
+    /// Cancels any pending flush and ignores later updates. Call when the stream ends.
+    public func cancel() {
+        lock.withLock {
+            cancelled = true
+            flushPending = false
+            flushTask?.cancel()
+            flushTask = nil
+        }
+    }
+
     public func apply(candle: Candle) {
-        lock.withLock { builder.apply(candle: candle) }
-        emit(candle)
+        emitLock.lock(); defer { emitLock.unlock() }
+        let go: Bool = lock.withLock {
+            guard !cancelled else { return false }
+            builder.apply(candle: candle)
+            // The authoritative candle supersedes any coalesced tick update still waiting to be flushed.
+            flushPending = false
+            flushTask?.cancel()
+            flushTask = nil
+            return true
+        }
+        if go { emit(candle) }
     }
 
     public func apply(trade: Trade) {
         let schedule: Bool = lock.withLock {
-            guard builder.apply(trade: trade) != nil, !flushPending else { return false }
+            guard !cancelled, builder.apply(trade: trade) != nil, !flushPending else { return false }
             flushPending = true
             return true
         }
         guard schedule else { return }
-        Task { [self] in
-            try? await Task.sleep(for: flushDelay)
-            let candle: Candle? = lock.withLock { flushPending = false; return builder.current }
-            if let candle { emit(candle) }
+        let task = Task { [weak self, flushDelay] in
+            do { try await Task.sleep(for: flushDelay) } catch { return }
+            self?.flush()
         }
+        lock.withLock {
+            if cancelled || !flushPending { task.cancel() } else { flushTask = task }
+        }
+    }
+
+    private func flush() {
+        emitLock.lock(); defer { emitLock.unlock() }
+        let candle: Candle? = lock.withLock {
+            defer { flushPending = false; flushTask = nil }
+            guard !cancelled, flushPending else { return nil }
+            return builder.current
+        }
+        if let candle { emit(candle) }
     }
 
     /// Rolls over at the interval boundary if it has passed.
     public func roll(now: Date = .now) {
-        if let rolled = lock.withLock({ builder.roll(now: now) }) { emit(rolled) }
+        emitLock.lock(); defer { emitLock.unlock() }
+        let rolled: Candle? = lock.withLock {
+            guard !cancelled, let rolled = builder.roll(now: now) else { return nil }
+            flushPending = false
+            flushTask?.cancel()
+            flushTask = nil
+            return rolled
+        }
+        if let rolled { emit(rolled) }
     }
 
     public func secondsUntilRoll(now: Date = .now) -> TimeInterval? {

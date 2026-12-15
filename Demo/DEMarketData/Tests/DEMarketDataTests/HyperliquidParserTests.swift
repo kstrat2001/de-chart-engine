@@ -74,7 +74,7 @@ import Testing
     }
 
     @Test func websocketURLUsesWSS() {
-        #expect(HyperliquidSource().websocketURL.scheme == "wss")
-        #expect(HyperliquidSource().websocketURL.path == "/ws")
+        #expect(HyperliquidSource().websocketURL?.scheme == "wss")
+        #expect(HyperliquidSource().websocketURL?.path == "/ws")
     }
 }
