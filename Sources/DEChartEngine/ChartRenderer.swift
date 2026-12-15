@@ -45,6 +45,10 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
+    deinit {
+        displayLink?.stop()
+    }
+
     public var isReady: Bool { core.isReady }
 
     // MARK: Display link (render thread)
@@ -137,41 +141,142 @@ struct RenderInputs: Sendable {
 }
 
 /// Drives a ChartRenderCore from CAMetalDisplayLink on its own thread.
+///
+/// The link is only touched on the render thread: stop() and setMaximumFPS(_:) record a request and wake the
+/// thread's run loop, and the thread applies it (invalidating the link when stopping). A new driver for a layer
+/// waits until the previous driver of that layer has invalidated its link, so two links never drive one layer.
 final class ChartDisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
     let layer: CAMetalLayer
     private let core: ChartRenderCore
     private let link: CAMetalDisplayLink
     private let thread: Thread
 
+    /// Lets the thread closure reference its driver without the driver retaining the thread's closure.
+    private final class WeakDriver: @unchecked Sendable { weak var value: ChartDisplayLinkDriver? }
+    /// CFRunLoop is thread-safe but not marked Sendable.
+    private struct RunLoopRef: @unchecked Sendable { let value: CFRunLoop }
+    private struct Requests: @unchecked Sendable {
+        var stop = false
+        var maximumFPS: Int?
+        var runLoop: RunLoopRef?
+        var finished = false
+    }
+    private let requests = OSAllocatedUnfairLock(initialState: Requests())
+    /// Signalled once the render thread has invalidated the link.
+    private let exited = DispatchSemaphore(value: 0)
+    private var finishedHandlers: [@Sendable () -> Void] = []
+
+    /// The driver currently owning each layer. The layer is weak (it may be deallocated and its address reused);
+    /// the driver is held until it finishes, so a released renderer still hands off cleanly to the next driver.
+    private struct LayerRef: @unchecked Sendable { weak var layer: CAMetalLayer?; var driver: ChartDisplayLinkDriver? }
+    private static let owners = OSAllocatedUnfairLock(initialState: [LayerRef]())
+
     init(core: ChartRenderCore, layer: CAMetalLayer, maximumFPS: Int) {
         self.core = core
         self.layer = layer
         link = CAMetalDisplayLink(metalLayer: layer)
         nonisolated(unsafe) let link = self.link
+        let owner = WeakDriver()
+        nonisolated(unsafe) let layer = layer
+        let requests = self.requests
+        let exited = self.exited
         thread = Thread {
-            link.add(to: .current, forMode: .default)
-            while !Thread.current.isCancelled {
-                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.25))
+            nonisolated(unsafe) let runLoop: CFRunLoop = CFRunLoopGetCurrent()
+            let previous = Self.takeOwnership(of: layer, by: owner.value)
+            // Wake this loop when the previous owner finishes, so the link is attached right after it.
+            previous?.whenFinished { CFRunLoopWakeUp(runLoop) }
+            requests.withLock { $0.runLoop = RunLoopRef(value: runLoop) }
+            var attached = false
+            var appliedFPS = maximumFPS
+            loop: while true {
+                let (stop, fps) = requests.withLock { r -> (Bool, Int?) in
+                    defer { r.maximumFPS = nil }
+                    return (r.stop, r.maximumFPS)
+                }
+                if stop { break loop }
+                if let fps { appliedFPS = fps }
+                if let fps, attached { Self.applyFrameRate(fps, to: link) }
+                if !attached, previous?.isFinished ?? true {
+                    Self.applyFrameRate(appliedFPS, to: link)
+                    link.add(to: .current, forMode: .default)
+                    attached = true
+                }
+                // Runs until a display-link callback or a wake-up from stop()/setMaximumFPS/the previous owner.
+                // The timeout is only a fallback in case a wake-up lands before the loop starts running.
+                _ = RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 1))
             }
-            link.invalidate()
+            if attached { link.invalidate() }
+            requests.withLock { $0.finished = true; $0.runLoop = nil }
+            exited.signal()
+            owner.value?.didFinish()
         }
         super.init()
+        owner.value = self
         link.preferredFrameLatency = 1
-        setMaximumFPS(maximumFPS)
         link.delegate = self
         thread.name = "DEChart render"
         thread.qualityOfService = .userInteractive
         thread.start()
     }
 
-    func setMaximumFPS(_ fps: Int) {
-        let maxFPS = Float(max(fps, 30))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxFPS), maximum: maxFPS, preferred: maxFPS)
+    deinit {
+        stop()
     }
 
+    /// True once the render thread has exited and invalidated its link.
+    var isFinished: Bool { requests.withLock { $0.finished } }
+
+    func setMaximumFPS(_ fps: Int) {
+        let runLoop = requests.withLock { r -> RunLoopRef? in r.maximumFPS = fps; return r.runLoop }
+        if let runLoop { CFRunLoopWakeUp(runLoop.value) }
+    }
+
+    /// Stops rendering and invalidates the link on the render thread. Returns without waiting.
     func stop() {
-        link.isPaused = true
-        thread.cancel()
+        let runLoop = requests.withLock { r -> RunLoopRef? in r.stop = true; return r.runLoop }
+        if let runLoop { CFRunLoopWakeUp(runLoop.value) }
+    }
+
+    /// Waits until the render thread has exited (tests).
+    func waitUntilFinished(timeout: TimeInterval) -> Bool {
+        guard exited.wait(timeout: .now() + timeout) == .success else { return false }
+        exited.signal()
+        return true
+    }
+
+    private func whenFinished(_ handler: @escaping @Sendable () -> Void) {
+        let done = requests.withLock { r -> Bool in
+            if !r.finished { finishedHandlers.append(handler) }
+            return r.finished
+        }
+        if done { handler() }
+    }
+
+    private func didFinish() {
+        let handlers = requests.withLock { r -> [@Sendable () -> Void] in defer { finishedHandlers = [] }; return finishedHandlers }
+        for h in handlers { h() }
+        Self.owners.withLock { list in
+            list.removeAll { $0.layer == nil || $0.driver == nil }
+            // Release the strong hold that kept this driver (and its thread) alive until the link was invalidated.
+            for i in list.indices where list[i].driver === self { list[i].driver = nil }
+        }
+    }
+
+    /// Registers driver as the owner of layer; returns the previous owner if it hasn't finished.
+    private static func takeOwnership(of layer: CAMetalLayer, by driver: ChartDisplayLinkDriver?) -> ChartDisplayLinkDriver? {
+        nonisolated(unsafe) let layer = layer
+        return owners.withLock { list in
+            list.removeAll { $0.layer == nil || $0.driver == nil }
+            let previous = list.first { $0.layer === layer }?.driver
+            list.removeAll { $0.layer === layer }
+            list.append(LayerRef(layer: layer, driver: driver))
+            return previous === driver ? nil : previous
+        }
+    }
+
+    private static func applyFrameRate(_ fps: Int, to link: CAMetalDisplayLink) {
+        let maxFPS = Float(max(fps, 30))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: min(60, maxFPS), maximum: maxFPS, preferred: maxFPS)
     }
 
     func metalDisplayLink(_ link: CAMetalDisplayLink, needsUpdate update: CAMetalDisplayLink.Update) {
@@ -185,8 +290,8 @@ final class ChartRenderCore: @unchecked Sendable {
     static let pixelFormat = MTLPixelFormat.bgra8Unorm
     static let layerFormat = MTLPixelFormat.rgba16Float
     static let framesInFlight = 3
-    private static let headerSize = 256
-    private static let lineUniformsOffset = 128
+    static let headerSize = 256
+    static let lineUniformsOffset = 128
 
     private struct Pipelines {
         var candle: any MTLRenderPipelineState
@@ -212,7 +317,8 @@ final class ChartRenderCore: @unchecked Sendable {
     private var allocators: [any MTL4CommandAllocator] = []
     private var argumentTable: (any MTL4ArgumentTable)?
     private var residencySet: (any MTLResidencySet)?
-    private var layersWithResidency: [ObjectIdentifier] = []
+    private struct WeakLayer { weak var layer: CAMetalLayer? }
+    private var layersWithResidency: [WeakLayer] = []
     #endif
     private var pipelines: Pipelines?
     private var frameEvent: (any MTLSharedEvent)?
@@ -265,10 +371,10 @@ final class ChartRenderCore: @unchecked Sendable {
             layer.maximumDrawableCount = 3
         }
         #if !targetEnvironment(simulator)
-        let id = ObjectIdentifier(layer)
-        if let queue, !layersWithResidency.contains(id) {
+        layersWithResidency.removeAll { $0.layer == nil }
+        if let queue, !layersWithResidency.contains(where: { $0.layer === layer }) {
             queue.addResidencySet(layer.residencySet)
-            layersWithResidency.append(id)
+            layersWithResidency.append(WeakLayer(layer: layer))
         }
         #endif
     }
