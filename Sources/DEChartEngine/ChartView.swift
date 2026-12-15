@@ -81,10 +81,19 @@ public struct ChartView: View {
                 }
                 .overlay {
                     // Equatable, so effect changes other than the grid toggle don't rebuild the labels.
-                    AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
-                               showsPrice: style.showsPriceLabels,
-                               showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
-                        .equatable()
+                    if effects.isEnabled("live") && effects.float("live", "axisSmoothing") > 0 {
+                        // Follows the render thread's eased price range every frame, so labels move with the grid.
+                        TimelineView(.animation) { _ in
+                            AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                                       showsPrice: style.showsPriceLabels,
+                                       showsTime: style.showsTimeLabels && effects.isEnabled("grid"), liveState: liveState)
+                        }
+                    } else {
+                        AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                                   showsPrice: style.showsPriceLabels,
+                                   showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
+                            .equatable()
+                    }
                 }
                 .overlay {
                     if effects.isEnabled("live") && effects.bool("live", "label") {
@@ -118,9 +127,25 @@ struct AxisLabels: View, Equatable {
     let size: CGSize
     let showsPrice: Bool
     let showsTime: Bool
+    /// When set, the labels use the price range the renderer drew (which may still be easing) instead of the target range.
+    var liveState: ChartLiveState? = nil
+
+    nonisolated static func == (a: AxisLabels, b: AxisLabels) -> Bool {
+        a.candles == b.candles && a.lineValues == b.lineValues && a.series == b.series && a.viewport == b.viewport
+            && a.size == b.size && a.showsPrice == b.showsPrice && a.showsTime == b.showsTime
+    }
+
+    private var axes: GridAxes? {
+        if let liveState, let min = liveState.snapshot.axisMin, let max = liveState.snapshot.axisMax {
+            let count = Swift.max(candles.count, lineValues?.count ?? 0)
+            let (lo, hi) = viewport.visibleRange(candleCount: count)
+            return GridAxes.make(range: (min, max), candles: candles, lo: lo, hi: hi, size: size)
+        }
+        return GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
+    }
 
     var body: some View {
-        if let axes = GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size) {
+        if let axes {
             let showsTime = showsTime && axes.time != nil
             ZStack(alignment: .topLeading) {
                 if showsPrice {

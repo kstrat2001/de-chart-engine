@@ -79,6 +79,9 @@ public final class ChartLiveState: @unchecked Sendable {
         public var isUp = true
         /// Decimals that match the price axis labels.
         public var fractionDigits = 2
+        /// The price range the renderer drew this frame (eased), for the axis labels. Nil until the first frame.
+        public var axisMin: Double?
+        public var axisMax: Double?
     }
 
     private let lock = NSLock()
@@ -107,4 +110,46 @@ public final class ChartLiveState: @unchecked Sendable {
         cachedText = snapshotValue.price.formatted(.number.precision(.fractionLength(snapshotValue.fractionDigits)))
         return cachedText
     }
+}
+
+/// The price axis as drawn: eases toward the auto-fit range when the data changes it, and snaps when the
+/// view itself changes (pan, zoom, series, new data set), so navigation never lags.
+struct PriceCamera {
+    struct Key: Equatable {
+        var visibleCount: Double
+        var rightEdge: Double?
+        var series: ChartSeries
+        var candles: Int
+        var line: Int
+    }
+
+    private(set) var min: Double?
+    private(set) var max: Double?
+    private var key: Key?
+    private(set) var isMoving = false
+
+    /// Returns the range to draw this frame.
+    mutating func update(target: (min: Double, max: Double), key newKey: Key, dt: Double, smoothing: Double,
+                         animate: Bool) -> (min: Double, max: Double) {
+        defer { key = newKey }
+        guard animate, smoothing > 1e-4, let oldMin = min, let oldMax = max, let old = key,
+              old.visibleCount == newKey.visibleCount, old.rightEdge == newKey.rightEdge, old.series == newKey.series,
+              abs(old.candles - newKey.candles) <= 1, abs(old.line - newKey.line) <= 1,
+              // A different market or a reload: the ranges don't overlap at all.
+              target.min <= oldMax, target.max >= oldMin else {
+            min = target.min; max = target.max; isMoving = false
+            return target
+        }
+        let a = LiveCandleEasing.alpha(dt: dt, smoothing: smoothing)
+        var nextMin = oldMin + (target.min - oldMin) * a
+        var nextMax = oldMax + (target.max - oldMax) * a
+        let epsilon = (target.max - target.min) * 2e-4
+        if abs(target.min - nextMin) <= epsilon { nextMin = target.min }
+        if abs(target.max - nextMax) <= epsilon { nextMax = target.max }
+        min = nextMin; max = nextMax
+        isMoving = nextMin != target.min || nextMax != target.max
+        return (nextMin, nextMax)
+    }
+
+    mutating func reset() { min = nil; max = nil; key = nil; isMoving = false }
 }

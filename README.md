@@ -82,7 +82,7 @@ Each effect has an `EffectManifest` listing its parameters. `EffectLibrary.built
 | `line` | `width`, `color`, `fill`, `fillOpacity`, `fillFade` |
 | `glow` | `intensity`, `radius`, `falloff`, `color`, `coreHeat`, `pulseSpeed`, `pulseAmount` |
 | `grid` | `color`, `opacity`, `width`, `majorBoost`, `dashed`, `dashLength`, `horizontal`, `vertical` |
-| `live` | `smoothing`, `pulse`, `pulseSpeed`, `priceLine`, `lineOpacity`, `label` |
+| `live` | `smoothing`, `pulse`, `pulseSpeed`, `priceLine`, `lineOpacity`, `label`, `axisSmoothing` |
 
 Each parameter is a float with a range, a toggle, or a color, with a default and a help string. Values are clamped to the manifest, and missing values fall back to defaults.
 
@@ -98,7 +98,7 @@ let halfway = ChartEffects.interpolate(ChartPreset.minimal.effects, ChartPreset.
 
 ### Live candle
 
-Update the last candle in place (same open time) and the chart eases to it instead of popping: the drawn open, high, low and close of the newest candle move a fraction of the way to their targets each frame, `1 − exp(−3·dt / smoothing)`, so `smoothing` (seconds) is the time to cover about 95% of a jump, whatever the display's refresh rate. A new candle grows from its open. The auto-fit price range follows the targets, so the grid and labels stay put while the candle eases; the camera itself still jumps when a new extreme is reached.
+Update the last candle in place (same open time) and the chart eases to it instead of popping: the drawn open, high, low and close of the newest candle move a fraction of the way to their targets each frame, `1 − exp(−3·dt / smoothing)`, so `smoothing` (seconds) is the time to cover about 95% of a jump, whatever the display's refresh rate. A new candle grows from its open. `axisSmoothing` eases the auto-fit price range itself: when a new high or low appears, the visible range, the grid and the axis labels glide to it instead of jumping, using the same frame-rate independent curve. Panning, zooming, switching series or loading different data snap straight to the new range, so navigation never lags. Set it to 0 for an instant axis.
 
 `pulse` brightens the live candle with a slow sine (`pulseSpeed` in Hz). `priceLine` draws a dashed line at the drawn last price, and `label` shows it as a tag on the right edge, green when the candle (or line) is up and red when down. The label is a SwiftUI overlay that follows the easing line every frame. Set `smoothing` to 0 for instant updates, or disable the effect to turn all of this off.
 
@@ -212,7 +212,7 @@ xcodebuild -scheme DEChartEngine -destination 'platform=macOS' test
 (cd Demo && xcodegen generate && xcodebuild -scheme DEChart -destination 'platform=macOS' test)
 ```
 
-The engine tests cover viewport math, the min/max index and incremental GPU uploads, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, glow, the grid and the last-price line, and the live candle's easing math (frame-rate independence, settling, wick covering the body) and animator (growth from the open, rollover, retirement). The DEMarketData tests cover the trade merge (close, range, volume, authoritative candle, rollover by trade and by clock, stale and repeated trades, coalescing) and the replay's intra-candle walk. The demo tests cover the showcase timeline and launch options.
+The engine tests cover viewport math, the min/max index and incremental GPU uploads, line geometry, the parameter model, preset round-trips, and offscreen renders of candles, lines, glow, the grid and the last-price line, and the price camera's easing (settling, frame-rate independence, snapping on navigation), and the live candle's easing math (frame-rate independence, settling, wick covering the body) and animator (growth from the open, rollover, retirement). The DEMarketData tests cover the trade merge (close, range, volume, authoritative candle, rollover by trade and by clock, stale and repeated trades, coalescing) and the replay's intra-candle walk. The demo tests cover the showcase timeline and launch options.
 
 ## Versioning
 
@@ -230,7 +230,6 @@ Planned, not yet implemented:
 - Depth chart
 - Order book heatmap
 - Playback of historical data at variable speed
-- Animated price camera, so the visible range eases when a live candle makes a new high or low
 
 ## License
 

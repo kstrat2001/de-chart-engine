@@ -62,6 +62,7 @@ public enum EffectLibrary {
             .toggle("priceLine", "Price line", default: true, help: "Dashed line across the chart at the last price, green or red by direction."),
             .float("lineOpacity", "Line opacity", default: 0.6, range: 0...1, help: "Brightness of the last-price line."),
             .toggle("label", "Price label", default: true, help: "Last price on the right edge."),
+            .float("axisSmoothing", "Axis smoothing", default: 0.35, range: 0...1.5, help: "Seconds the price axis takes to settle when a new high or low appears. 0 jumps straight to it."),
         ])
 
     public static let builtIn: [EffectManifest] = [line, glow, grid, live]

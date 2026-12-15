@@ -228,6 +228,8 @@ final class ChartRenderCore: @unchecked Sendable {
     // The forming candle's drawn values; written over the uploaded targets every frame.
     private var animator = LiveCandleAnimator()
     private var lastAnimationTime: Double?
+    private var priceCamera = PriceCamera()
+    private var lastCameraTime: Double?
     /// First sample each slot still needs to copy (Int.max = up to date).
     private var candleDirty = Array(repeating: 0, count: framesInFlight)
     private var lineDirty = Array(repeating: 0, count: framesInFlight)
@@ -602,6 +604,22 @@ final class ChartRenderCore: @unchecked Sendable {
         let last = Int(hi.rounded(.up))
         guard let range = visibleRange(first: first, last: last, showCandles: showCandles, showLine: showLine) else { return nil }
 
+
+        // The price axis eases toward the auto-fit range; the camera, grid, price line and labels all use the eased range.
+        var cameraDt = 0.0
+        if animate {
+            let now = CACurrentMediaTime()
+            cameraDt = lastCameraTime.map { min(max(now - $0, 0), 0.1) } ?? 0
+            lastCameraTime = now
+        } else {
+            lastCameraTime = nil
+        }
+        let targetRange = range
+        let shownRange = priceCamera.update(
+            target: targetRange,
+            key: .init(visibleCount: state.viewport.visibleCount, rightEdge: state.viewport.rightEdge, series: series,
+                       candles: candles.count, line: line.count),
+            dt: cameraDt, smoothing: effects.isEnabled("live") ? Double(effects.float("live", "axisSmoothing")) : 0, animate: animate)
         let candleRange = showCandles ? first..<max(first, min(candles.count, last)) : 0..<0
         // One extra point on each side so the line runs off the edges.
         let lineFirst = max(0, first - 1)
@@ -630,7 +648,7 @@ final class ChartRenderCore: @unchecked Sendable {
             lastAnimationTime = now
             let c = candles
             let retired = animator.advance(count: c.count, target: { SIMD4(c[$0].open, c[$0].high, c[$0].low, c[$0].close) },
-                                           dt: dt, smoothing: smoothing, epsilon: (range.max - range.min) * 5e-5)
+                                           dt: dt, smoothing: smoothing, epsilon: (shownRange.max - shownRange.min) * 5e-5)
             for s in 0..<Self.framesInFlight { for i in retired { candleDirty[s] = min(candleDirty[s], i); lineDirty[s] = min(lineDirty[s], i) } }
         } else if animate || !live {
             lastAnimationTime = nil
@@ -673,8 +691,8 @@ final class ChartRenderCore: @unchecked Sendable {
             viewportSize: viewportSize,
             xLo: Float(lo - Double(first)),
             xHi: Float(hi - Double(first)),
-            yLo: Float(range.min - base),
-            yHi: Float(range.max - base),
+            yLo: Float(shownRange.min - base),
+            yHi: Float(shownRange.max - base),
             bodyFraction: style.bodyFraction,
             wickWidthPx: max(1, style.wickWidth * scale),
             xOrigin: Int32(first),
@@ -688,13 +706,13 @@ final class ChartRenderCore: @unchecked Sendable {
         (buffer.contents() + Self.lineUniformsOffset).copyMemory(from: &lineUniforms, byteCount: MemoryLayout<LineUniforms>.size)
 
         // Gridlines come from the same tick computation as ChartView's axis labels; rebuilt only when their inputs change.
-        let key = GridKey(lo: lo, hi: hi, min: range.min, max: range.max, size: viewportSize, scale: scale,
+        let key = GridKey(lo: lo, hi: hi, min: shownRange.min, max: shownRange.max, size: viewportSize, scale: scale,
                           effects: effects, count: candles.count, firstTime: candles.first?.time, lastTime: candles.last?.time)
         if slotGridKey[slot] != key {
             if grid?.key != key {
                 var lines: [GridLineInstance] = []
                 if effects.isEnabled("grid"),
-                   let axes = GridAxes.make(range: range, candles: candles, lo: lo, hi: hi,
+                   let axes = GridAxes.make(range: shownRange, candles: candles, lo: lo, hi: hi,
                                             size: CGSize(width: Double(size.width) / Double(scale), height: Double(size.height) / Double(scale))) {
                     lines = GridGeometry.lines(axes: axes, effects: effects, sizePx: viewportSize, scale: scale)
                 }
@@ -711,8 +729,8 @@ final class ChartRenderCore: @unchecked Sendable {
         // Last-price line (one more instance after the grid lines) and the label's position.
         var hasPriceLine = false
         var labelState = ChartLiveState.Snapshot()
-        if let value = lastValue, range.max > range.min, value >= range.min, value <= range.max {
-            let fraction = (value - range.min) / (range.max - range.min)
+        if let value = lastValue, shownRange.max > shownRange.min, value >= shownRange.min, value <= shownRange.max {
+            let fraction = (value - shownRange.min) / (shownRange.max - shownRange.min)
             let color = lastIsUp ? style.up : style.down
             if effects.bool("live", "priceLine") {
                 let thickness = max(1, scale.rounded())
@@ -727,11 +745,13 @@ final class ChartRenderCore: @unchecked Sendable {
             }
             if effects.bool("live", "label") {
                 let target = candles.last?.close ?? value
-                let step = GridTicks.niceStep(span: range.max - range.min, targetCount: min(max(Int(Double(size.height) / Double(scale) / 64), 2), 14))
+                let step = GridTicks.niceStep(span: shownRange.max - shownRange.min, targetCount: min(max(Int(Double(size.height) / Double(scale) / 64), 2), 14))
                 labelState = .init(isVisible: true, yFraction: fraction, price: state.lineValues == nil ? target : value, isUp: lastIsUp,
                                    fractionDigits: max(0, Int(-floor(log10(step) + 1e-9))))
             }
         }
+        labelState.axisMin = shownRange.min
+        labelState.axisMax = shownRange.max
         state.liveState?.set(labelState)
 
         return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line,
