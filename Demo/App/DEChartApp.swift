@@ -1,6 +1,9 @@
 import DEChartEngine
 import DEMarketData
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 @main
 struct DEChartApp: App {
@@ -8,7 +11,15 @@ struct DEChartApp: App {
     @State private var look = LookModel(launch: AppEnvironment.launch)
     @State private var showcase = Showcase()
 
+    /// Unit tests run inside this app as their host. They must not open or activate a window.
+    static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+        || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
+        || ProcessInfo.processInfo.environment["XCTestSessionIdentifier"] != nil
+
     init() {
+        #if os(macOS)
+        if Self.isTesting { NSApplication.shared.setActivationPolicy(.prohibited) }
+        #endif
         if AppEnvironment.launch.perf {
             ChartPerfMonitor.shared.isEnabled = true
             ChartPerfMonitor.shared.logsToConsole = true
@@ -20,6 +31,7 @@ struct DEChartApp: App {
             ContentView(model: model, look: look, showcase: showcase)
                 .frame(minWidth: 640, minHeight: 360)
         }
+        .defaultLaunchBehavior(Self.isTesting ? .suppressed : .automatic)
         .defaultSize(width: 1280, height: 720)
         .commands {
             CommandMenu("Demo") {
