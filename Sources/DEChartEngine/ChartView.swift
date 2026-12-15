@@ -1,26 +1,44 @@
 import MetalKit
+import QuartzCore
 import SwiftUI
 
-/// SwiftUI candlestick chart backed by a Metal view.
+/// SwiftUI chart backed by a Metal view: candles, a line series, or both, with line effects.
 /// Drag to pan, pinch (or scroll vertically on macOS) to zoom, double-click / double-tap to jump back to live.
 public struct ChartView: View {
     private let candles: [ChartCandle]
+    private let lineValues: [Double]?
+    private let series: ChartSeries
+    private let effects: ChartEffects
     private let style: ChartStyle
     @State private var internalViewport = ChartViewport()
-    @State private var gestureStart: ChartViewport?
-
+    // Each gesture keeps its own anchor, so ending one while the other is still active doesn't re-anchor it.
+    @State private var dragStart: ChartViewport?
+    @State private var magnifyStart: ChartViewport?
+    @State private var liveState = ChartLiveState()
     private let externalViewport: Binding<ChartViewport>?
 
     /// Creates a chart whose pan/zoom state is kept inside the view.
-    public init(candles: [ChartCandle], style: ChartStyle = ChartStyle()) {
+    /// - Parameters:
+    ///   - lineValues: values for the line series, aligned with `candles`. `nil` uses the candle closes.
+    ///   - series: which series to draw.
+    ///   - effects: line appearance and effect settings.
+    public init(candles: [ChartCandle], lineValues: [Double]? = nil, series: ChartSeries = .candles,
+                effects: ChartEffects = .standard, style: ChartStyle = ChartStyle()) {
         self.candles = candles
+        self.lineValues = lineValues
+        self.series = series
+        self.effects = effects
         self.style = style
         self.externalViewport = nil
     }
 
     /// Creates a chart whose pan/zoom state is stored in `viewport`, so the caller can read or change it.
-    public init(candles: [ChartCandle], viewport: Binding<ChartViewport>, style: ChartStyle = ChartStyle()) {
+    public init(candles: [ChartCandle], viewport: Binding<ChartViewport>, lineValues: [Double]? = nil,
+                series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle()) {
         self.candles = candles
+        self.lineValues = lineValues
+        self.series = series
+        self.effects = effects
         self.style = style
         self.externalViewport = viewport
     }
@@ -32,106 +50,363 @@ public struct ChartView: View {
         }
     }
 
+    private var sampleCount: Int { max(candles.count, lineValues?.count ?? 0) }
+
     public var body: some View {
         GeometryReader { geo in
-            MetalChartRepresentable(candles: candles, viewport: viewportBinding, style: style)
+            MetalChartRepresentable(content: content, viewport: viewportBinding, count: sampleCount)
                 .gesture(
                     DragGesture(minimumDistance: 2)
                         .onChanged { value in
-                            let start = gestureStart ?? viewport
-                            gestureStart = start
+                            let start = dragStart ?? viewport
+                            dragStart = start
                             var vp = start
                             let width = max(geo.size.width, 1)
-                            vp.pan(byCandles: value.translation.width / width * vp.visibleCount, candleCount: candles.count)
+                            vp.pan(byCandles: value.translation.width / width * vp.visibleCount, candleCount: sampleCount)
                             viewport = vp
                         }
-                        .onEnded { _ in gestureStart = nil }
+                        .onEnded { _ in dragStart = nil }
                 )
                 .simultaneousGesture(
                     MagnifyGesture()
                         .onChanged { value in
-                            let start = gestureStart ?? viewport
-                            gestureStart = start
+                            let start = magnifyStart ?? viewport
+                            magnifyStart = start
                             var vp = start
                             vp.zoom(by: value.magnification)
                             viewport = vp
                         }
-                        .onEnded { _ in gestureStart = nil }
+                        .onEnded { _ in magnifyStart = nil }
                 )
                 .onTapGesture(count: 2) {
                     resetToLive()
                 }
-                .overlay(alignment: .trailing) { priceAxis }
+                .overlay {
+                    // Equatable, so effect changes other than the grid toggle don't rebuild the labels.
+                    if effects.isEnabled("live") && effects.float("live", "axisSmoothing") > 0 {
+                        // Follows the render thread's eased price range, redrawing only when its snapshot changes,
+                        // so labels move with the grid and an idle chart does no per-frame work.
+                        LiveAxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                                       showsPrice: style.showsPriceLabels,
+                                       showsTime: style.showsTimeLabels && effects.isEnabled("grid"), liveState: liveState)
+                    } else {
+                        AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                                   showsPrice: style.showsPriceLabels,
+                                   showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
+                            .equatable()
+                    }
+                }
+                .overlay {
+                    if effects.isEnabled("live") && effects.bool("live", "label") {
+                        LastPriceLabel(state: liveState, size: geo.size, up: style.up, down: style.down)
+                    }
+                }
         }
+    }
+
+    private var content: ChartContent {
+        ChartContent(candles: candles, lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState)
     }
 
     private var viewportBinding: Binding<ChartViewport> {
         Binding(get: { viewport }, set: { viewport = $0 })
     }
 
-    /// Jumps back to following the newest candle, keeping the current zoom.
+    /// Jumps back to following the newest sample, keeping the current zoom.
     private func resetToLive() {
         viewport = ChartViewport(visibleCount: viewport.visibleCount)
     }
+}
 
-    @ViewBuilder
-    private var priceAxis: some View {
-        let (lo, hi) = viewport.visibleRange(candleCount: candles.count)
-        if let range = ChartViewport.priceRange(of: candles, lo: lo, hi: hi) {
-            VStack(alignment: .trailing) {
-                Text(range.max, format: .number.precision(.significantDigits(6)))
-                Spacer()
-                Text((range.max + range.min) / 2, format: .number.precision(.significantDigits(6)))
-                Spacer()
-                Text(range.min, format: .number.precision(.significantDigits(6)))
+/// Axis labels that follow the render thread's eased price range. Redraws only when ChartLiveState reports a
+/// change (a new price, or the axis still easing), never on a timer.
+struct LiveAxisLabels: View {
+    let candles: [ChartCandle]
+    let lineValues: [Double]?
+    let series: ChartSeries
+    let viewport: ChartViewport
+    let size: CGSize
+    let showsPrice: Bool
+    let showsTime: Bool
+    let liveState: ChartLiveState
+    @State private var revision = 0
+    @State private var observer: UUID?
+    @State private var cache = AxisCache()
+
+    var body: some View {
+        let _ = revision
+        AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size,
+                   showsPrice: showsPrice, showsTime: showsTime, liveState: liveState, cache: cache)
+            .onAppear {
+                guard observer == nil else { return }
+                observer = liveState.addObserver { revision &+= 1 }
+                revision &+= 1 // pick up changes made before this view started observing
+            }
+            .onDisappear {
+                if let observer { liveState.removeObserver(observer) }
+                observer = nil
+            }
+    }
+}
+
+/// Memoizes GridAxes.make for the axis labels by its inputs.
+final class AxisCache {
+    private struct Key: Equatable {
+        var range: (Double, Double)?
+        var lo: Double
+        var hi: Double
+        var size: CGSize
+        var series: ChartSeries
+        var candles: [ChartCandle]
+        var lineValues: [Double]?
+
+        static func == (a: Key, b: Key) -> Bool {
+            a.range?.0 == b.range?.0 && a.range?.1 == b.range?.1 && a.lo == b.lo && a.hi == b.hi && a.size == b.size
+                && a.series == b.series && a.candles == b.candles && a.lineValues == b.lineValues
+        }
+    }
+    private var key: Key?
+    private var value: GridAxes?
+    private(set) var computations = 0
+
+    fileprivate func axes(range: (min: Double, max: Double)?, candles: [ChartCandle], lineValues: [Double]?, series: ChartSeries,
+                          lo: Double, hi: Double, size: CGSize, viewport: ChartViewport) -> GridAxes? {
+        let k = Key(range: range.map { ($0.min, $0.max) }, lo: lo, hi: hi, size: size, series: series, candles: candles, lineValues: lineValues)
+        if let key, key == k { return value }
+        computations += 1
+        key = k
+        value = range.map { GridAxes.make(range: $0, candles: candles, lo: lo, hi: hi, size: size) }
+            ?? GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
+        return value
+    }
+}
+
+/// Price labels on the right edge and time labels along the bottom, placed from the same
+/// ticks the renderer uses for the grid.
+struct AxisLabels: View, Equatable {
+    let candles: [ChartCandle]
+    let lineValues: [Double]?
+    let series: ChartSeries
+    let viewport: ChartViewport
+    let size: CGSize
+    let showsPrice: Bool
+    let showsTime: Bool
+    /// When set, the labels use the price range the renderer drew (which may still be easing) instead of the target range.
+    var liveState: ChartLiveState? = nil
+    /// Optional memo for the axes computation.
+    var cache: AxisCache? = nil
+
+    nonisolated static func == (a: AxisLabels, b: AxisLabels) -> Bool {
+        a.candles == b.candles && a.lineValues == b.lineValues && a.series == b.series && a.viewport == b.viewport
+            && a.size == b.size && a.showsPrice == b.showsPrice && a.showsTime == b.showsTime
+    }
+
+    private var axes: GridAxes? {
+        if let liveState, let min = liveState.snapshot.axisMin, let max = liveState.snapshot.axisMax {
+            let count = Swift.max(candles.count, lineValues?.count ?? 0)
+            let (lo, hi) = viewport.visibleRange(candleCount: count)
+            if let cache { return cache.axes(range: (min, max), candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi, size: size, viewport: viewport) }
+            return GridAxes.make(range: (min, max), candles: candles, lo: lo, hi: hi, size: size)
+        }
+        if let cache {
+            let count = Swift.max(candles.count, lineValues?.count ?? 0)
+            let (lo, hi) = viewport.visibleRange(candleCount: count)
+            return cache.axes(range: nil, candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi, size: size, viewport: viewport)
+        }
+        return GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
+    }
+
+    var body: some View {
+        if let axes {
+            let showsTime = showsTime && axes.time != nil
+            ZStack(alignment: .topLeading) {
+                if showsPrice {
+                    ForEach(axes.price.ticks, id: \.value) { tick in
+                        let y = size.height * (1 - axes.yFraction(tick.value))
+                        if y > 8 && y < size.height - (showsTime ? 24 : 8) {
+                            Text(axes.price.label(tick.value))
+                                .frame(width: 90, alignment: .trailing)
+                                .position(x: size.width - 51, y: y - 1)
+                        }
+                    }
+                }
+                if showsTime, let time = axes.time {
+                    ForEach(time.ticks, id: \.date) { tick in
+                        let x = size.width * axes.xFraction(tick.index)
+                        if x > 36 && x < size.width - 60 {
+                            Text(tick.label)
+                                .fontWeight(tick.isMajor ? .semibold : .regular)
+                                .fixedSize()
+                                .position(x: x, y: size.height - 11)
+                        }
+                    }
+                }
             }
             .font(.caption.monospacedDigit())
             .foregroundStyle(.secondary)
-            .padding(6)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .allowsHitTesting(false)
         }
+    }
+}
+
+/// The last price on the right edge, colored by direction. Reads the render thread's position every frame,
+/// so it moves with the easing candle and price line.
+struct LastPriceLabel: View {
+    let state: ChartLiveState
+    let size: CGSize
+    let up: SIMD4<Float>
+    let down: SIMD4<Float>
+
+    @State private var revision = 0
+    @State private var observer: UUID?
+
+    var body: some View {
+        // Redraws only when the render thread's snapshot changes, so an idle chart does no per-frame work.
+        let _ = revision
+        Group {
+            let s = state.snapshot
+            if s.isVisible {
+                let c = s.isUp ? up : down
+                Text(state.text)
+                    .font(.caption.monospacedDigit().weight(.semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color(.sRGB, red: Double(c.x), green: Double(c.y), blue: Double(c.z), opacity: 0.9),
+                                in: RoundedRectangle(cornerRadius: 3))
+                    .frame(width: 90, alignment: .trailing)
+                    .position(x: size.width - 51, y: size.height * (1 - s.yFraction))
+            }
+        }
+        .allowsHitTesting(false)
+        .onAppear {
+            guard observer == nil else { return }
+            observer = state.addObserver { revision &+= 1 }
+            revision &+= 1 // pick up changes made before this view started observing
+        }
+        .onDisappear {
+            if let observer { state.removeObserver(observer) }
+            observer = nil
+        }
+    }
+}
+
+/// Everything the renderer draws, passed through the representable as one value.
+struct ChartContent {
+    var candles: [ChartCandle]
+    var lineValues: [Double]?
+    var series: ChartSeries
+    var effects: ChartEffects
+    var style: ChartStyle
+    var liveState: ChartLiveState?
+
+    @MainActor func apply(to renderer: ChartRenderer, viewport: ChartViewport) {
+        let recorder = ChartPerfMonitor.recorder
+        let start = CACurrentMediaTime()
+        let interval = ChartPerfMonitor.signposter.beginInterval("Update")
+        defer {
+            ChartPerfMonitor.signposter.endInterval("Update", interval)
+            if recorder.isEnabled { recorder.update(CACurrentMediaTime() - start) }
+        }
+        if renderer.candles != candles { renderer.candles = candles }
+        if renderer.lineValues != lineValues { renderer.lineValues = lineValues }
+        renderer.series = series
+        renderer.effects = effects
+        renderer.style = style
+        if renderer.liveState !== liveState { renderer.liveState = liveState }
+        renderer.viewport = viewport
     }
 }
 
 #if os(macOS)
 import AppKit
 
-final class ChartMTKView: MTKView {
+/// A layer-backed view whose CAMetalLayer the renderer draws into from its display-link thread.
+final class ChartLayerView: NSView {
+    let renderer: ChartRenderer
     var onScroll: ((CGFloat, CGFloat, CGFloat) -> Void)?
+    private let metalLayer = CAMetalLayer()
+
+    init(renderer: ChartRenderer) {
+        self.renderer = renderer
+        super.init(frame: .zero)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .never
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    override func makeBackingLayer() -> CALayer { metalLayer }
 
     override func scrollWheel(with event: NSEvent) {
         onScroll?(event.scrollingDeltaX, event.scrollingDeltaY, bounds.width)
     }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        updateDisplayLink()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateDrawableSize()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateDrawableSize()
+    }
+
+    private var scale: CGFloat { window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2 }
+
+    private func updateDrawableSize() {
+        metalLayer.contentsScale = scale
+        let size = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
+        renderer.setScale(scale)
+    }
+
+    private func updateDisplayLink() {
+        if let window {
+            updateDrawableSize()
+            renderer.startDisplayLink(layer: metalLayer, scale: scale, maximumFPS: window.screen?.maximumFramesPerSecond ?? 120)
+        } else {
+            renderer.stopDisplayLink()
+        }
+    }
 }
 
 struct MetalChartRepresentable: NSViewRepresentable {
-    var candles: [ChartCandle]
+    var content: ChartContent
     @Binding var viewport: ChartViewport
-    var style: ChartStyle
+    var count: Int
 
-    func makeCoordinator() -> CandleRenderer { CandleRenderer() }
+    func makeCoordinator() -> ChartRenderer { ChartRenderer() }
 
-    func makeNSView(context: Context) -> ChartMTKView {
-        let view = ChartMTKView(frame: .zero, device: nil)
-        context.coordinator.attach(to: view)
+    func makeNSView(context: Context) -> ChartLayerView {
+        let view = ChartLayerView(renderer: context.coordinator)
         apply(to: view, renderer: context.coordinator)
         return view
     }
 
-    func updateNSView(_ view: ChartMTKView, context: Context) {
+    func updateNSView(_ view: ChartLayerView, context: Context) {
         apply(to: view, renderer: context.coordinator)
     }
 
-    private func apply(to view: ChartMTKView, renderer: CandleRenderer) {
-        renderer.candles = candles
-        renderer.viewport = viewport
-        renderer.style = style
+    static func dismantleNSView(_ view: ChartLayerView, coordinator: ChartRenderer) {
+        coordinator.stopDisplayLink()
+    }
+
+    private func apply(to view: ChartLayerView, renderer: ChartRenderer) {
+        content.apply(to: renderer, viewport: viewport)
         let binding = $viewport
-        let count = candles.count
+        let count = count
         view.onScroll = { dx, dy, width in
             var vp = binding.wrappedValue
             if abs(dy) > abs(dx) {
-                vp.zoom(by: 1 + Double(dy) * 0.01)
+                // Exponential, so zoom in and out are symmetric and fast downward scrolls never give a factor <= 0.
+                vp.zoom(by: exp(Double(dy) * 0.01))
             } else if width > 0 {
                 vp.pan(byCandles: Double(dx) / Double(width) * vp.visibleCount, candleCount: count)
             }
@@ -142,24 +417,64 @@ struct MetalChartRepresentable: NSViewRepresentable {
 #else
 import UIKit
 
+/// A view whose CAMetalLayer the renderer draws into from its display-link thread.
+final class ChartLayerView: UIView {
+    let renderer: ChartRenderer
+
+    override class var layerClass: AnyClass { CAMetalLayer.self }
+    private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+
+    init(renderer: ChartRenderer) {
+        self.renderer = renderer
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    private var scale: CGFloat { window?.screen.scale ?? traitCollection.displayScale }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateDrawableSize()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if let window {
+            updateDrawableSize()
+            renderer.startDisplayLink(layer: metalLayer, scale: scale, maximumFPS: window.screen.maximumFramesPerSecond)
+        } else {
+            renderer.stopDisplayLink()
+        }
+    }
+
+    private func updateDrawableSize() {
+        metalLayer.contentsScale = scale
+        let size = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        if metalLayer.drawableSize != size { metalLayer.drawableSize = size }
+        renderer.setScale(scale)
+    }
+}
+
 struct MetalChartRepresentable: UIViewRepresentable {
-    var candles: [ChartCandle]
+    var content: ChartContent
     @Binding var viewport: ChartViewport
-    var style: ChartStyle
+    var count: Int
 
-    func makeCoordinator() -> CandleRenderer { CandleRenderer() }
+    func makeCoordinator() -> ChartRenderer { ChartRenderer() }
 
-    func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: .zero, device: nil)
-        context.coordinator.attach(to: view)
+    func makeUIView(context: Context) -> ChartLayerView {
+        let view = ChartLayerView(renderer: context.coordinator)
         updateUIView(view, context: context)
         return view
     }
 
-    func updateUIView(_ view: MTKView, context: Context) {
-        context.coordinator.candles = candles
-        context.coordinator.viewport = viewport
-        context.coordinator.style = style
+    func updateUIView(_ view: ChartLayerView, context: Context) {
+        content.apply(to: context.coordinator, viewport: viewport)
+    }
+
+    static func dismantleUIView(_ view: ChartLayerView, coordinator: ChartRenderer) {
+        coordinator.stopDisplayLink()
     }
 }
 #endif
