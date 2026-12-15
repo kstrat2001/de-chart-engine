@@ -4,6 +4,7 @@ import SwiftUI
 /// Enables the monitor while shown.
 public struct ChartPerfHUD: View {
     @State private var monitor = ChartPerfMonitor.shared
+    @State private var wasEnabledBefore = false
 
     public init() {}
 
@@ -30,7 +31,14 @@ public struct ChartPerfHUD: View {
         .background(.black.opacity(0.65), in: RoundedRectangle(cornerRadius: 6))
         .foregroundStyle(.white)
         .allowsHitTesting(false)
-        .onAppear { monitor.isEnabled = true }
+        .onAppear {
+            // Remember whether someone else (for example --perf logging) already had the monitor on.
+            wasEnabledBefore = monitor.isEnabled
+            monitor.isEnabled = true
+        }
+        .onDisappear {
+            if !wasEnabledBefore && !monitor.logsToConsole { monitor.isEnabled = false }
+        }
     }
 
     private func row(_ name: String, _ v: PerfSummary) -> some View {

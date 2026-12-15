@@ -120,11 +120,21 @@ final class PerfRecorder: Sendable {
 
     /// Must be called before the drawable is presented.
     func trackPresent(_ drawable: any MTLDrawable, acquiredAt: Double) {
+        // The iOS Simulator's MTLDrawable has no presented handler; presentation timing is skipped there.
+        #if !targetEnvironment(simulator)
         drawable.addPresentedHandler { [weak self] d in
             let t = d.presentedTime
             guard t > 0 else { return }
             self?.lock.withLock { $0.presented.append(t); $0.toPresent.append(t - acquiredAt) }
         }
+        #endif
+    }
+
+    /// Frames per second from frame intervals; 0 when there are none or they sum to zero (identical timestamps).
+    static func fps(intervals: [Double]) -> Double {
+        let total = intervals.reduce(0, +)
+        guard total > 0, total.isFinite else { return 0 }
+        return Double(intervals.count) / total
     }
 
     /// Summarizes and resets the samples about every half second.
@@ -142,7 +152,7 @@ final class PerfRecorder: Sendable {
         let times = s.presented.count >= 2 ? s.presented.sorted() : s.drawTimes
         let intervals = zip(times.dropFirst(), times).map { $0 - $1 }
         out.frame = PerfSummary(seconds: intervals)
-        out.fps = intervals.isEmpty ? 0 : Double(intervals.count) / intervals.reduce(0, +)
+        out.fps = Self.fps(intervals: intervals)
         out.cpu = PerfSummary(seconds: s.cpu)
         out.prepare = PerfSummary(seconds: s.prepare)
         out.encode = PerfSummary(seconds: s.encode)
