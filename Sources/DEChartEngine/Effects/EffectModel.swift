@@ -86,6 +86,7 @@ public struct EffectParameter: Sendable, Equatable, Codable, Identifiable {
         case (.toggle, .toggle?):
             return value!
         case (.color, .color(let c)?):
+            guard c.x.isFinite, c.y.isFinite, c.z.isFinite, c.w.isFinite else { return defaultValue }
             return .color(simd_clamp(c, SIMD4(repeating: 0), SIMD4(repeating: 1)))
         default:
             return defaultValue

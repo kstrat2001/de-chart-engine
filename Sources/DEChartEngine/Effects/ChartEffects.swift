@@ -76,11 +76,19 @@ public enum EffectLibrary {
 /// Values are always sanitized against the manifests, so out-of-range or unknown input is safe.
 public struct ChartEffects: Sendable, Equatable, Codable {
     public private(set) var states: [EffectState]
+    /// Manifests these settings were built from (built-in by default, or custom ones passed to the initializer).
+    /// Not encoded: decoded settings use the built-in manifests.
+    public private(set) var manifests: [EffectManifest] = EffectLibrary.builtIn
+
+    private func manifest(_ id: String) -> EffectManifest? {
+        manifests.first { $0.id == id }
+    }
 
     public static let standard = ChartEffects(states: [])
 
     /// Builds settings from `states`, filling missing effects and values with defaults and clamping the rest.
     public init(states: [EffectState], manifests: [EffectManifest] = EffectLibrary.builtIn) {
+        self.manifests = manifests
         self.states = manifests.map { manifest in
             let given = states.first { $0.id == manifest.id }
             var state = EffectState(manifest: manifest)
@@ -112,12 +120,12 @@ public struct ChartEffects: Sendable, Equatable, Codable {
 
     public mutating func setEnabled(_ enabled: Bool, _ id: String) {
         guard let i = states.firstIndex(where: { $0.id == id }),
-              EffectLibrary.manifest(id)?.toggleable ?? true else { return }
+              manifest(id)?.toggleable ?? true else { return }
         states[i].enabled = enabled
     }
 
     public func value(_ id: String, _ key: String) -> EffectValue? {
-        guard let parameter = EffectLibrary.manifest(id)?.parameter(key) else { return self[id]?.values[key] }
+        guard let parameter = manifest(id)?.parameter(key) else { return self[id]?.values[key] }
         return parameter.sanitized(self[id]?.values[key])
     }
 
@@ -128,7 +136,7 @@ public struct ChartEffects: Sendable, Equatable, Codable {
     /// Sets a value, clamped to the manifest. Unknown effects or keys are ignored.
     public mutating func set(_ value: EffectValue, _ id: String, _ key: String) {
         guard let i = states.firstIndex(where: { $0.id == id }),
-              let parameter = EffectLibrary.manifest(id)?.parameter(key) else { return }
+              let parameter = manifest(id)?.parameter(key) else { return }
         states[i].values[key] = parameter.sanitized(value)
     }
 
@@ -137,7 +145,9 @@ public struct ChartEffects: Sendable, Equatable, Codable {
     public static func interpolate(_ a: ChartEffects, _ b: ChartEffects, _ t: Float) -> ChartEffects {
         let t = min(max(t, 0), 1)
         var result = t < 0.5 ? a : b
-        for manifest in EffectLibrary.builtIn {
+        var manifests = a.manifests
+        manifests += b.manifests.filter { m in !manifests.contains { $0.id == m.id } }
+        for manifest in manifests {
             let aOn = a.isEnabled(manifest.id), bOn = b.isEnabled(manifest.id)
             for parameter in manifest.parameters {
                 guard let va = a.value(manifest.id, parameter.key), let vb = b.value(manifest.id, parameter.key) else { continue }

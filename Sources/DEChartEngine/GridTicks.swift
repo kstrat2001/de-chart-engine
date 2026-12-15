@@ -46,6 +46,8 @@ public enum GridTicks {
         guard kLo.isFinite, kHi.isFinite, kHi >= kLo, kHi - kLo < 400 else {
             return PriceAxis(step: step, fractionDigits: digits, ticks: [])
         }
+        // Int(Double) traps outside Int's range (huge prices with a tiny step).
+        guard kLo >= -9.2e18, kHi <= 9.2e18 else { return PriceAxis(step: step, fractionDigits: digits, ticks: []) }
         let ticks = (Int(kLo)...Int(kHi)).map { PriceTick(value: Double($0) * step, isMajor: $0 % majorEvery == 0) }
         return PriceAxis(step: step, fractionDigits: digits, ticks: ticks)
     }
@@ -97,18 +99,28 @@ public enum GridTicks {
         func index(at time: Double) -> Double { Double(a) + 0.5 + (time - anchor) / dt }
 
         let tLo = time(at: lo), tHi = time(at: hi)
-        let offset = Double(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: (tLo + tHi) / 2)))
         let shift = step == 604_800 ? 4 * 86400.0 : 0 // the epoch is a Thursday; weeks start on Monday
-        let kLo = ceil((tLo + offset - shift) / step)
-        let kHi = floor((tHi + offset - shift) / step)
-        guard kLo.isFinite, kHi.isFinite, kHi >= kLo, kHi - kLo < 400 else { return TimeAxis(step: step, ticks: []) }
+        // Local-time offset per instant, so ticks stay on local boundaries on both sides of a DST change.
+        func offset(at t: Double) -> Double { Double(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: t))) }
+        // UTC time of local tick k, correcting the offset once in case the first guess crossed a DST change.
+        func utc(of k: Int) -> (t: Double, offset: Double) {
+            let local = Double(k) * step + shift
+            var o = offset(at: local - offset(at: (tLo + tHi) / 2))
+            o = offset(at: local - o)
+            return (local - o, o)
+        }
+        let kLo = ceil((tLo + offset(at: tLo) - shift) / step)
+        let kHi = floor((tHi + offset(at: tHi) - shift) / step)
+        guard kLo.isFinite, kHi.isFinite, kHi >= kLo, kHi - kLo < 400, kLo >= -9.2e18, kHi <= 9.2e18 else {
+            return TimeAxis(step: step, ticks: [])
+        }
 
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
         let majorStep: TimeInterval = step < 60 ? 60 : step < 3600 ? (step <= 60 ? 300 : 3600) : step < 86400 ? 86400 : 0
 
         let ticks = (Int(kLo)...Int(kHi)).map { k -> TimeTick in
-            let t = Double(k) * step - offset + shift
+            let (t, offset) = utc(of: k)
             let date = Date(timeIntervalSince1970: t)
             var isMajor = false
             if majorStep > 0 {

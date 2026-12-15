@@ -42,7 +42,7 @@ public struct ChartSeries: OptionSet, Sendable, Hashable, Codable {
     }
 }
 
-/// Colors and sizes for the candle pass. Colors are linear RGBA.
+/// Colors and sizes for the candle pass. Colors are sRGB RGBA (straight alpha), matching the .bgra8Unorm drawable.
 /// Line and glow appearance live in `ChartEffects` so they can be edited and saved as presets.
 public struct ChartStyle: Sendable, Equatable {
     public var background: SIMD4<Double> = [0.05, 0.06, 0.08, 1]

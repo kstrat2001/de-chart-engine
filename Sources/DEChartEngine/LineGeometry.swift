@@ -1,7 +1,8 @@
 import simd
 
-/// CPU-side geometry for the line series. The renderer uses `screenPoints` to build the GPU
-/// point buffer; `segmentQuad` and `distanceToSegment` mirror the vertex and fragment shaders.
+/// CPU-side geometry for the line series. The renderer uploads points in data space and the vertex shader
+/// transforms them to the screen; screenPoints is the equivalent CPU transform, and segmentQuad and
+/// distanceToSegment mirror the vertex and fragment shaders.
 public enum LineGeometry {
     /// Converts values to drawable pixels (origin bottom left).
     /// - Parameters:

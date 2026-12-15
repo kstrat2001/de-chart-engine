@@ -43,7 +43,7 @@ public struct ChartPreset: Sendable, Equatable, Codable, Identifiable {
     public init(jsonData: Data) throws {
         let preset = try JSONDecoder().decode(ChartPreset.self, from: jsonData)
         guard preset.format == Self.formatName else { throw PresetError.wrongFormat(preset.format) }
-        guard preset.version <= Self.currentVersion else { throw PresetError.unsupportedVersion(preset.version) }
+        guard (1...Self.currentVersion).contains(preset.version) else { throw PresetError.unsupportedVersion(preset.version) }
         self = preset
     }
 
