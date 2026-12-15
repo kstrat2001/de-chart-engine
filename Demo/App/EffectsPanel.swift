@@ -41,14 +41,18 @@ struct EffectsPanel: View {
             if case .failure(let e) = result { error = e.localizedDescription }
         }
         .fileImporter(isPresented: $importing, allowedContentTypes: [.json]) { result in
-            do {
-                let url = try result.get()
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                look.load(try ChartPreset(jsonData: Data(contentsOf: url)))
-                error = nil
-            } catch {
-                self.error = "Couldn't load preset: \(error.localizedDescription)"
+            // Read off the main actor; the file can be large or on a slow volume.
+            Task {
+                do {
+                    let url = try result.get()
+                    let scoped = url.startAccessingSecurityScopedResource()
+                    defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+                    let data = try await Task.detached { try Data(contentsOf: url) }.value
+                    look.load(try ChartPreset(jsonData: data))
+                    error = nil
+                } catch {
+                    self.error = "Couldn't load preset: \(error.localizedDescription)"
+                }
             }
         }
     }
@@ -74,7 +78,7 @@ struct EffectsPanel: View {
             }
             .buttonStyle(.borderless)
 
-            Picker("Series", selection: $look.series) {
+            Picker("Series", selection: Binding(get: { look.series }, set: { look.series = $0; look.edited() })) {
                 Text("Candles").tag(ChartSeries.candles)
                 Text("Line").tag(ChartSeries.line)
                 Text("Both").tag(ChartSeries.candlesAndLine)

@@ -31,7 +31,9 @@ struct DEChartApp: App {
             ContentView(model: model, look: look, showcase: showcase)
                 .frame(minWidth: 640, minHeight: 360)
         }
+        #if os(macOS)
         .defaultLaunchBehavior(Self.isTesting ? .suppressed : .automatic)
+        #endif
         .defaultSize(width: 1280, height: 720)
         .commands {
             CommandMenu("Demo") {
@@ -89,8 +91,10 @@ struct LaunchOptions {
             return arguments[i + 1]
         }
         // Unit tests run inside the app; never touch the network from there.
-        let testing = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
-        if arguments.contains("--replay") || arguments.contains("--showcase") || testing { source = .replay }
+        let testing = DEChartApp.isTesting
+        if arguments.contains("--replay") || arguments.contains("--showcase") || arguments.contains("--render-showcase") || testing {
+            source = .replay
+        }
         switch value("--series") {
         case "candles": series = .candles
         case "line": series = .line
@@ -105,7 +109,8 @@ struct LaunchOptions {
         clean = arguments.contains("--clean")
         noPanel = arguments.contains("--no-panel")
         showsEffects = !noPanel && (arguments.contains("--effects") || panelSection != nil)
-        if let size = value("--window")?.split(separator: "x").compactMap({ Double($0) }), size.count == 2 {
+        if let size = value("--window")?.split(separator: "x").compactMap({ Double($0) }), size.count == 2,
+           size.allSatisfy({ $0.isFinite && $0 > 0 }) {
             windowSize = CGSize(width: size[0], height: size[1])
         }
         captions = arguments.contains("--captions")

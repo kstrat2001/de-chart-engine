@@ -24,7 +24,7 @@ final class ChartModel {
 
     @ObservationIgnored private let makeSource: (DataSourceKind) -> any MarketDataSource
     /// Working copy that absorbs bursts (the history snapshot arrives as hundreds of yields);
-    /// `candles` is published from it at most every 50 ms so SwiftUI doesn't re-render per candle.
+    /// `candles` is published from it at most every 16 ms so SwiftUI doesn't re-render per candle.
     @ObservationIgnored private var working: [Candle] = []
     @ObservationIgnored private var publishScheduled = false
     @ObservationIgnored private var lastPublish = ContinuousClock.now
@@ -33,8 +33,11 @@ final class ChartModel {
     private static let publishInterval = Duration.milliseconds(16)
     @ObservationIgnored private var generation = 0
     private static let maxCandles = 5_000
-    private var streamTask: Task<Void, Never>?
-    private var started = false
+    @ObservationIgnored private var streamTask: Task<Void, Never>?
+    @ObservationIgnored private var symbolsTask: Task<Void, Never>?
+    @ObservationIgnored private var started = false
+    /// Bumped on every source switch, so a symbol list from the previous source is ignored.
+    @ObservationIgnored private var sourceGeneration = 0
 
     init(sourceKind: DataSourceKind, makeSource: @escaping (DataSourceKind) -> any MarketDataSource) {
         self.sourceKind = sourceKind
@@ -60,32 +63,41 @@ final class ChartModel {
         chartCandles = []
         working = []
         dirtyFrom = 0
+        publishScheduled = false
         let source = source
         let symbol = symbol
         let interval = interval
         streamTask = Task { [weak self] in
             var attempt = 0
             while !Task.isCancelled {
-                self?.status = "Connecting…"
+                guard self?.setStatus("Connecting…", generation: generation) == true else { return }
                 do {
                     for try await candle in source.candles(symbol, interval: interval) {
-                        guard let self, self.generation == generation else { return }
+                        guard let self, self.generation == generation, !Task.isCancelled else { return }
                         self.merge(candle)
                         self.schedulePublish()
                         if self.status != "Live" { self.status = "Live" }
                         attempt = 0
                     }
-                    if Task.isCancelled { return }
-                    self?.status = "Stream ended"
+                    self?.setStatus("Stream ended", generation: generation)
                     return
                 } catch {
-                    self?.status = "Disconnected: \(error.localizedDescription)"
+                    if Task.isCancelled { return }
+                    self?.setStatus("Disconnected: \(error.localizedDescription)", generation: generation)
                 }
                 // Simple reconnect with capped backoff.
                 attempt += 1
                 try? await Task.sleep(for: .seconds(min(30, 1 << min(attempt, 5))))
             }
         }
+    }
+
+    /// Sets the status only if this stream is still the current one, so a cancelled stream can't overwrite it.
+    @discardableResult
+    private func setStatus(_ text: String, generation: Int) -> Bool {
+        guard self.generation == generation else { return false }
+        if status != text { status = text }
+        return true
     }
 
     private func switchSource() {
@@ -95,12 +107,15 @@ final class ChartModel {
     }
 
     private func loadSymbols() {
+        symbolsTask?.cancel()
+        sourceGeneration += 1
+        let token = sourceGeneration
         let source = source
-        Task {
-            if let list = try? await source.symbols(), !list.isEmpty {
-                symbols = list
-                if !list.contains(symbol) { symbol = list[0] }
-            }
+        symbolsTask = Task { [weak self] in
+            guard let list = try? await source.symbols(), !list.isEmpty, !Task.isCancelled,
+                  let self, self.sourceGeneration == token else { return }
+            symbols = list
+            if !list.contains(symbol) { symbol = list[0] }
         }
     }
 
@@ -143,8 +158,14 @@ final class ChartModel {
                         working.insert(candle, at: i + 1)
                         dirtyFrom = min(dirtyFrom, i + 1)
                     }
-                } else {
+                } else if working.count < Self.maxCandles {
                     working.insert(candle, at: 0)
+                    dirtyFrom = 0
+                } else {
+                    return // older than everything kept; the history is capped
+                }
+                if working.count > Self.maxCandles {
+                    working.removeFirst(working.count - Self.maxCandles)
                     dirtyFrom = 0
                 }
                 return

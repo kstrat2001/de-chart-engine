@@ -34,7 +34,12 @@ final class LookModel {
         showsCaptions = launch.captions
     }
 
-    var allPresets: [ChartPreset] { ChartPreset.builtIn + customPresets }
+    /// Built-in presets followed by loaded ones. A loaded preset with a built-in name replaces it in the list,
+    /// so every entry's id (its name) stays unique.
+    var allPresets: [ChartPreset] {
+        ChartPreset.builtIn.map { builtIn in customPresets.first { $0.name == builtIn.name } ?? builtIn }
+            + customPresets.filter { custom in !ChartPreset.builtIn.contains { $0.name == custom.name } }
+    }
 
     var style: ChartStyle {
         var style = ChartStyle()

@@ -16,16 +16,24 @@ enum SnapshotMode {
         renderer.candles = model.chartCandles
         renderer.series = look.series
         renderer.effects = look.effects
+        renderer.style = look.style
         renderer.viewport = look.viewport
-        if let image = renderer.snapshot(width: 1600, height: 800),
-           let destination = CGImageDestinationCreateWithURL(URL(fileURLWithPath: path) as CFURL, UTType.png.identifier as CFString, 1, nil) {
-            CGImageDestinationAddImage(destination, image, nil)
-            let ok = CGImageDestinationFinalize(destination)
-            print("snapshot \(ok ? "written" : "failed"): \(path) candles=\(model.candles.count) status=\(model.status)")
-        } else {
+        guard let image = renderer.snapshot(width: 1600, height: 800) else {
             print("snapshot failed: \(renderer.setupError ?? "no image")")
+            exit(1)
         }
+        guard write(image, to: URL(fileURLWithPath: path)) else {
+            print("snapshot failed: couldn't write \(path)")
+            exit(1)
+        }
+        print("snapshot written: \(path) candles=\(model.candles.count) status=\(model.status)")
         exit(0)
+    }
+
+    private static func write(_ image: CGImage, to url: URL) -> Bool {
+        guard let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) else { return false }
+        CGImageDestinationAddImage(destination, image, nil)
+        return CGImageDestinationFinalize(destination)
     }
 
     /// `--render-showcase <dir>`: renders the scripted tour offscreen as numbered PNG frames
@@ -37,9 +45,15 @@ enum SnapshotMode {
         let renderer = ChartRenderer()
         renderer.candles = model.chartCandles
         renderer.style = look.style
-        try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        do {
+            try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
+        } catch {
+            print("render failed: couldn't create \(directory): \(error.localizedDescription)")
+            exit(1)
+        }
         let frames = Int(Showcase.totalDuration * fps)
         for frame in 0..<frames {
+          autoreleasepool {
             let t = Double(frame) / fps
             Showcase.apply(at: t, to: look)
             renderer.series = look.series
@@ -50,10 +64,11 @@ enum SnapshotMode {
                 exit(1)
             }
             let url = URL(fileURLWithPath: directory).appendingPathComponent(String(format: "frame_%05d.png", frame))
-            if let destination = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) {
-                CGImageDestinationAddImage(destination, image, nil)
-                CGImageDestinationFinalize(destination)
+            guard write(image, to: url) else {
+                print("render failed: couldn't write \(url.path)")
+                exit(1)
             }
+          }
         }
         print("rendered \(frames) frames to \(directory)")
         exit(0)

@@ -119,7 +119,7 @@ final class Showcase {
                     look.showsEffectsPanel = true
                     openedPanel = true
                 }
-                Self.apply(at: elapsed.truncatingRemainder(dividingBy: Self.totalDuration), to: look)
+                Self.apply(at: elapsed, to: look)
                 try? await Task.sleep(for: .milliseconds(16))
             }
             _ = self
@@ -133,16 +133,18 @@ final class Showcase {
         look.caption = nil
     }
 
-    /// Sets the look for time `t` seconds into the tour.
+    /// Sets the look for time T seconds into the tour; times past the end wrap around to the start.
+    /// On the first pass the first step starts from its own look, so the tour doesn't open by blending out of the last step.
     static func apply(at t: Double, to look: LookModel) {
-        var remaining = t
+        let firstPass = t < totalDuration
+        var remaining = t.truncatingRemainder(dividingBy: totalDuration)
         var index = 0
         while index < steps.count - 1 && remaining >= steps[index].duration {
             remaining -= steps[index].duration
             index += 1
         }
         let step = steps[index]
-        let previous = steps[(index + steps.count - 1) % steps.count]
+        let previous = index == 0 && firstPass ? steps[0] : steps[(index + steps.count - 1) % steps.count]
         let blend = smoothstep(min(remaining / transition, 1))
         let p = min(remaining / step.duration, 1)
 

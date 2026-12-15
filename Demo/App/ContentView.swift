@@ -18,8 +18,14 @@ struct ContentView: View {
             HStack(spacing: 0) {
                 // The panel keeps its full width and is revealed by a growing, clipped container,
                 // so it slides in from the left edge and the chart resizes smoothly beside it.
-                EffectsPanel(look: look)
-                    .frame(width: Self.panelWidth)
+                // Only mounted while visible, so a hidden panel doesn't observe effect changes.
+                ZStack(alignment: .trailing) {
+                    if panelVisible {
+                        EffectsPanel(look: look)
+                            .frame(width: Self.panelWidth)
+                            .transition(.move(edge: .leading))
+                    }
+                }
                     .frame(width: panelVisible ? Self.panelWidth : 0, alignment: .trailing)
                     .clipped()
                     .opacity(panelVisible ? 1 : 0)
@@ -114,9 +120,10 @@ private struct Toolbar: View {
             }
             .labelsHidden()
             .frame(width: 64)
-            .help("Candle interval")
+            .disabled(model.sourceKind == .replay)
+            .help(model.sourceKind == .replay ? "Replay plays its recording's own interval" : "Candle interval")
 
-            Picker("Series", selection: $look.series) {
+            Picker("Series", selection: Binding(get: { look.series }, set: { look.series = $0; look.edited() })) {
                 Image(systemName: "chart.bar.xaxis").tag(ChartSeries.candles).help("Candles")
                 Image(systemName: "chart.xyaxis.line").tag(ChartSeries.line).help("Line")
                 Image(systemName: "square.stack.3d.up").tag(ChartSeries.candlesAndLine).help("Line over candles")
