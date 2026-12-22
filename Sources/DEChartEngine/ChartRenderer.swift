@@ -290,11 +290,12 @@ final class ChartRenderCore: @unchecked Sendable {
     static let pixelFormat = MTLPixelFormat.bgra8Unorm
     static let layerFormat = MTLPixelFormat.rgba16Float
     static let framesInFlight = 3
-    static let headerSize = 256
-    static let lineUniformsOffset = 128
+    static let headerSize = 512
+    static let lineUniformsOffset = 256
 
     private struct Pipelines {
         var candle: any MTLRenderPipelineState
+        var volume: any MTLRenderPipelineState
         var fill: any MTLRenderPipelineState
         var line: any MTLRenderPipelineState
         var composite: any MTLRenderPipelineState
@@ -331,6 +332,7 @@ final class ChartRenderCore: @unchecked Sendable {
     private var frameBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
     private var candleBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
     private var lineBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
+    private var volumeBuffers: [(any MTLBuffer)?] = Array(repeating: nil, count: framesInFlight)
     // The forming candle's drawn values; written over the uploaded targets every frame.
     private var animator = LiveCandleAnimator()
     private var lastAnimationTime: Double?
@@ -339,6 +341,7 @@ final class ChartRenderCore: @unchecked Sendable {
     /// First sample each slot still needs to copy (Int.max = up to date).
     private var candleDirty = Array(repeating: 0, count: framesInFlight)
     private var lineDirty = Array(repeating: 0, count: framesInFlight)
+    private var volumeDirty = Array(repeating: 0, count: framesInFlight)
     private var slotGridKey: [GridKey?] = Array(repeating: nil, count: framesInFlight)
     private var slotGridCount = Array(repeating: 0, count: framesInFlight)
 
@@ -349,6 +352,7 @@ final class ChartRenderCore: @unchecked Sendable {
     private var base: Double = 0
     private var candleRanges = RangeIndex()
     private var lineRanges = RangeIndex()
+    private var volumeRanges = RangeIndex()
     private var grid: (key: GridKey, lines: [GridLineInstance])?
 
     init() {
@@ -402,7 +406,7 @@ final class ChartRenderCore: @unchecked Sendable {
             guard allocators.count == Self.framesInFlight else { throw RendererError.setup("command allocators") }
 
             let tableDescriptor = MTL4ArgumentTableDescriptor()
-            tableDescriptor.maxBufferBindCount = 5
+            tableDescriptor.maxBufferBindCount = 6
             argumentTable = try device.makeArgumentTable(descriptor: tableDescriptor)
 
             let residencySet = try device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
@@ -481,6 +485,7 @@ final class ChartRenderCore: @unchecked Sendable {
         #endif
         return Pipelines(
             candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
+            volume: try make("volume", "volume_vertex", "candle_fragment", .over, .off),
             fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
             line: try make("line", "line_vertex", "line_fragment", .off, .max),
             composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
@@ -574,15 +579,20 @@ final class ChartRenderCore: @unchecked Sendable {
         }
         if rebase {
             base = candles.first?.close ?? line.first(where: { $0.isFinite }) ?? 0
-            for s in 0..<Self.framesInFlight { candleDirty[s] = 0; lineDirty[s] = 0 }
+            for s in 0..<Self.framesInFlight { candleDirty[s] = 0; lineDirty[s] = 0; volumeDirty[s] = 0 }
         } else {
             for s in 0..<Self.framesInFlight {
                 candleDirty[s] = min(candleDirty[s], candleStart)
                 lineDirty[s] = min(lineDirty[s], lineStart)
+                volumeDirty[s] = min(volumeDirty[s], candleStart)
             }
         }
         let c = candles
         candleRanges.update(count: c.count, from: candleStart, low: { c[$0].low }, high: { c[$0].high })
+        volumeRanges.update(count: c.count, from: candleStart, low: { _ in 0 }, high: {
+            let v = c[$0].volume
+            return v.isFinite ? min(max(0, v), Double(Float.greatestFiniteMagnitude)) : .nan
+        })
         let l = line
         lineRanges.update(count: l.count, from: lineStart, low: { l[$0] }, high: { l[$0] })
     }
@@ -601,7 +611,7 @@ final class ChartRenderCore: @unchecked Sendable {
     }
 
     /// Makes sure the slot's data buffers hold every sample, copying only what changed since the slot last ran.
-    private func uploadData(slot: Int) -> (candles: (any MTLBuffer)?, line: (any MTLBuffer)?) {
+    private func uploadData(slot: Int) -> (candles: (any MTLBuffer)?, line: (any MTLBuffer)?, volume: (any MTLBuffer)?) {
         let cb = ensureCapacity(&candleBuffers[slot], count: candles.count, stride: MemoryLayout<SIMD4<Float>>.stride,
                                 label: "candles \(slot)", dirty: &candleDirty[slot])
         if let cb, candleDirty[slot] < candles.count {
@@ -619,7 +629,17 @@ final class ChartRenderCore: @unchecked Sendable {
             for i in lineDirty[slot]..<line.count { p[i] = Float(line[i] - base) }
         }
         lineDirty[slot] = Int.max
-        return (cb, lb)
+        let vb = ensureCapacity(&volumeBuffers[slot], count: candles.count, stride: MemoryLayout<Float>.stride,
+                                label: "volume \(slot)", dirty: &volumeDirty[slot])
+        if let vb, volumeDirty[slot] < candles.count {
+            let p = vb.contents().bindMemory(to: Float.self, capacity: candles.count)
+            for i in volumeDirty[slot]..<candles.count {
+                let v = candles[i].volume
+                p[i] = v.isFinite ? Float(min(max(0, v), Double(Float.greatestFiniteMagnitude))) : 0
+            }
+        }
+        volumeDirty[slot] = Int.max
+        return (cb, lb, vb)
     }
 
     private func ensureCapacity(_ buffer: inout (any MTLBuffer)?, count: Int, stride: Int, label: String, dirty: inout Int) -> (any MTLBuffer)? {
@@ -649,8 +669,10 @@ final class ChartRenderCore: @unchecked Sendable {
         var buffer: any MTLBuffer
         var candleBuffer: (any MTLBuffer)?
         var lineBuffer: (any MTLBuffer)?
+        var volumeBuffer: (any MTLBuffer)?
         var candleRange: Range<Int>
         var lineRange: Range<Int>
+        var volumeRange: Range<Int>
         var gridCount: Int
         var gridOffset: Int
         var hasPriceLine: Bool
@@ -791,6 +813,20 @@ final class ChartRenderCore: @unchecked Sendable {
             }
         }
 
+        // Volume histogram: enabled when both ChartStyle.volume and the "volume" effect allow it.
+        let volumeEnabled = style.volume.enabled && effects.isEnabled("volume")
+        let rawVolHeight = style.volume.heightFraction != VolumeStyle.defaultHeightFraction
+            ? style.volume.heightFraction : effects.float("volume", "height")
+        let volumeHeightFraction = min(max(rawVolHeight, 0.05), 0.5)
+        let rawVolOpacity = style.volume.opacity != VolumeStyle.defaultOpacity
+            ? style.volume.opacity : effects.float("volume", "opacity")
+        let volumeOpacity = min(max(rawVolOpacity, 0), 1)
+        let visibleCandleRange = first..<max(first, min(candles.count, last))
+        let maxVolume = (volumeEnabled && volumeOpacity > 0.001 && !visibleCandleRange.isEmpty)
+            ? (volumeRanges.query(visibleCandleRange.lowerBound, visibleCandleRange.upperBound)?.max ?? 0)
+            : 0
+        let volumeRange = (maxVolume > 0 && data.candles != nil && data.volume != nil) ? visibleCandleRange : 0..<0
+
         // The camera: x in samples relative to an integer origin (exact in float), y relative to the data base.
         let viewportSize = SIMD2(Float(size.width), Float(size.height))
         var uniforms = ChartUniforms(
@@ -806,7 +842,12 @@ final class ChartRenderCore: @unchecked Sendable {
             livePulse: live ? effects.float("live", "pulse") : 0,
             livePhase: Float((Double(time) * Double(effects.float("live", "pulseSpeed"))).truncatingRemainder(dividingBy: 1) * 2 * .pi),
             upColor: style.up,
-            downColor: style.down)
+            downColor: style.down,
+            volumeUpColor: style.volume.upColor ?? style.up,
+            volumeDownColor: style.volume.downColor ?? style.down,
+            volumeMax: Float(maxVolume),
+            volumeHeightFraction: volumeHeightFraction,
+            volumeOpacity: volumeOpacity)
         buffer.contents().copyMemory(from: &uniforms, byteCount: MemoryLayout<ChartUniforms>.size)
         var lineUniforms = LineUniforms(effects: effects, viewportSize: viewportSize, scale: scale, time: time)
         (buffer.contents() + Self.lineUniformsOffset).copyMemory(from: &lineUniforms, byteCount: MemoryLayout<LineUniforms>.size)
@@ -860,8 +901,8 @@ final class ChartRenderCore: @unchecked Sendable {
         labelState.axisMax = shownRange.max
         state.liveState?.set(labelState)
 
-        return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line,
-                     candleRange: candleRange, lineRange: lineRange,
+        return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line, volumeBuffer: data.volume,
+                     candleRange: candleRange, lineRange: lineRange, volumeRange: volumeRange,
                      gridCount: slotGridCount[slot], gridOffset: gridOffset, hasPriceLine: hasPriceLine,
                      drawFill: lineUniforms.fillTopAlpha > 0.001)
     }
@@ -881,6 +922,10 @@ final class ChartRenderCore: @unchecked Sendable {
         if hasLine && frame.drawFill {
             setPipeline(pipelines.fill)
             draw(.triangleStrip, points.lowerBound * 2, points.count * 2, 1, 0)
+        }
+        if !frame.volumeRange.isEmpty {
+            setPipeline(pipelines.volume)
+            draw(.triangle, 0, 6, frame.volumeRange.count, frame.volumeRange.lowerBound)
         }
         if !frame.candleRange.isEmpty {
             setPipeline(pipelines.candle)
@@ -953,6 +998,7 @@ final class ChartRenderCore: @unchecked Sendable {
                 encoder.setVertexBuffer(frame.lineBuffer, offset: 0, index: 2)
                 encoder.setVertexBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
                 encoder.setVertexBuffer(frame.buffer, offset: frame.gridOffset, index: 4)
+                encoder.setVertexBuffer(frame.volumeBuffer, offset: 0, index: 5)
                 encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
             }
             encodeDraws(frame, pipelines: pipelines,
@@ -996,6 +1042,7 @@ final class ChartRenderCore: @unchecked Sendable {
                 argumentTable.setAddress(frame.lineBuffer?.gpuAddress ?? address, index: 2)
                 argumentTable.setAddress(address + UInt64(Self.lineUniformsOffset), index: 3)
                 argumentTable.setAddress(address + UInt64(frame.gridOffset), index: 4)
+                argumentTable.setAddress(frame.volumeBuffer?.gpuAddress ?? address, index: 5)
                 encoder.setArgumentTable(argumentTable, stages: [.vertex, .fragment])
             }
             encodeDraws(frame, pipelines: pipelines,

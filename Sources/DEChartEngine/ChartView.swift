@@ -10,11 +10,14 @@ public struct ChartView: View {
     private let series: ChartSeries
     private let effects: ChartEffects
     private let style: ChartStyle
+    private let title: String?
+    private let onCrosshairChange: ((ChartCrosshairPoint?) -> Void)?
     @State private var internalViewport = ChartViewport()
     // Each gesture keeps its own anchor, so ending one while the other is still active doesn't re-anchor it.
     @State private var dragStart: ChartViewport?
     @State private var magnifyStart: ChartViewport?
     @State private var liveState = ChartLiveState()
+    @State private var crosshairState = CrosshairState()
     private let externalViewport: Binding<ChartViewport>?
 
     /// Creates a chart whose pan/zoom state is kept inside the view.
@@ -22,24 +25,33 @@ public struct ChartView: View {
     ///   - lineValues: values for the line series, aligned with `candles`. `nil` uses the candle closes.
     ///   - series: which series to draw.
     ///   - effects: line appearance and effect settings.
+    ///   - style: candle, volume and label appearance.
+    ///   - title: optional label shown at the start of the OHLCV readout bar (e.g. `"BTC · 1m"`).
+    ///   - onCrosshairChange: called when the hovered candle or pointer price changes.
     public init(candles: [ChartCandle], lineValues: [Double]? = nil, series: ChartSeries = .candles,
-                effects: ChartEffects = .standard, style: ChartStyle = ChartStyle()) {
+                effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
+                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
         self.candles = candles
         self.lineValues = lineValues
         self.series = series
         self.effects = effects
         self.style = style
+        self.title = title
+        self.onCrosshairChange = onCrosshairChange
         self.externalViewport = nil
     }
 
     /// Creates a chart whose pan/zoom state is stored in `viewport`, so the caller can read or change it.
     public init(candles: [ChartCandle], viewport: Binding<ChartViewport>, lineValues: [Double]? = nil,
-                series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle()) {
+                series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
+                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
         self.candles = candles
         self.lineValues = lineValues
         self.series = series
         self.effects = effects
         self.style = style
+        self.title = title
+        self.onCrosshairChange = onCrosshairChange
         self.externalViewport = viewport
     }
 
@@ -101,6 +113,38 @@ public struct ChartView: View {
                         LastPriceLabel(state: liveState, size: geo.size, up: style.up, down: style.down)
                     }
                 }
+                .overlay {
+                    if style.showsCrosshair && effects.isEnabled("crosshair") {
+                        CrosshairOverlay(
+                            candles: candles, lineValues: lineValues, series: series,
+                            viewport: viewport, size: geo.size, style: style, effects: effects,
+                            liveState: liveState, crosshairState: crosshairState,
+                            title: title, onCrosshairChange: onCrosshairChange
+                        )
+                    }
+                }
+                .onContinuousHover { phase in
+                    switch phase {
+                    case .active(let location):
+                        crosshairState.location = location
+                    case .ended:
+                        crosshairState.location = nil
+                    }
+                }
+                #if os(iOS)
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.25)
+                        .sequenced(before: DragGesture(minimumDistance: 0))
+                        .onChanged { value in
+                            if case .second(true, let drag) = value, let drag {
+                                crosshairState.location = drag.location
+                            }
+                        }
+                        .onEnded { _ in
+                            crosshairState.location = nil
+                        }
+                )
+                #endif
         }
     }
 
