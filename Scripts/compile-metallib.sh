@@ -31,7 +31,7 @@ case "${PLATFORM}" in
   iossimulator)
     SDK="iphonesimulator"
     STD="-std=metal3.2"
-    EXTRA_FLAGS=(-DDECHART_ALLOW_MSL3=1)
+    EXTRA_FLAGS=(-DDECHART_ALLOW_MSL3=1 -DDECHART_SIMULATOR=1)
     OUT_NAME="DEChartEngine-iossimulator.metallib"
     ;;
   *)

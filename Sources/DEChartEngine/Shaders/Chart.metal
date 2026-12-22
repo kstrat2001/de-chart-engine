@@ -260,7 +260,12 @@ static inline float segmentDistance(float2 p, float2 a, float2 b) {
 }
 
 struct LayerOut {
+#if defined(DECHART_SIMULATOR)
+    // iOS Simulator: the line layer is attachment 0 of its own pass (see composite below).
+    float4 layer [[color(0)]];
+#else
     float4 layer [[color(1)]];
+#endif
 };
 
 fragment LayerOut line_fragment(LineOut in [[stage_in]], constant LineUniforms &lu [[buffer(3)]])
@@ -300,8 +305,20 @@ vertex CompositeOut composite_vertex(uint vid [[vertex_id]])
     return out;
 }
 
+#if defined(DECHART_SIMULATOR)
+// The iOS Simulator cannot read render targets from a fragment shader (programmable blending /
+// framebuffer fetch fails pipeline creation with "reading from a rendertarget is not supported").
+// There the line layer is rendered into a stored private texture in a separate pass, and this
+// composite samples it as an ordinary texture. Same blend math, same pixels.
+fragment float4 composite_fragment(CompositeOut in [[stage_in]], texture2d<float> layer [[texture(0)]])
+{
+    constexpr sampler nearest(coord::pixel, filter::nearest);
+    return layer.sample(nearest, in.position.xy);
+}
+#else
 fragment float4 composite_fragment(CompositeOut in [[stage_in]], float4 layer [[color(1)]])
 {
     // Blend state: dst = src + dst * (1 - src.a). Glow adds light; the opaque core covers.
     return layer;
 }
+#endif

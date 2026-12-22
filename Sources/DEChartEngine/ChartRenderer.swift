@@ -528,7 +528,9 @@ final class ChartRenderCore: @unchecked Sendable {
         #if targetEnvironment(simulator)
         var binaryArchive: (any MTLBinaryArchive)?
         var archiveHit = false
-        var shouldSerialize = false
+        // Never serialize a new archive on the simulator: MTLBinaryArchive.serialize aborts the
+        // process there (assertion "Target device architecture is nil").
+        let shouldSerialize = false
         if let archiveURL {
             if FileManager.default.fileExists(atPath: archiveURL.path) {
                 if ShaderLibrary.verifyArchiveIntegrity(at: archiveURL) {
@@ -544,12 +546,6 @@ final class ChartRenderCore: @unchecked Sendable {
                     ShaderLibrary.removeArchive(at: archiveURL)
                 }
             }
-            if binaryArchive == nil {
-                if let empty = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor()) {
-                    binaryArchive = empty
-                    shouldSerialize = true
-                }
-            }
         }
         func make(_ name: String, _ vertex: String, _ fragment: String, _ blend0: Blend, _ blend1: Blend) throws -> any MTLRenderPipelineState {
             let d = MTLRenderPipelineDescriptor()
@@ -559,7 +555,12 @@ final class ChartRenderCore: @unchecked Sendable {
             if let binaryArchive {
                 d.binaryArchives = [binaryArchive]
             }
-            for (i, (format, blend)) in [(Self.pixelFormat, blend0), (Self.layerFormat, blend1)].enumerated() {
+            // Simulator: the line pass renders only into the layer texture (attachment 0), and every
+            // other pipeline uses attachment 0 only. Device keeps attachment 1 as the tile-memory layer.
+            let attachments: [(MTLPixelFormat, Blend)] = name == "line"
+                ? [(Self.layerFormat, blend1)]
+                : [(Self.pixelFormat, blend0)]
+            for (i, (format, blend)) in attachments.enumerated() {
                 let a = d.colorAttachments[i]!
                 a.pixelFormat = format
                 switch blend {
@@ -927,10 +928,12 @@ final class ChartRenderCore: @unchecked Sendable {
     private func layer(width: Int, height: Int) -> (any MTLTexture)? {
         if let layerTexture, layerTexture.width == width, layerTexture.height == height { return layerTexture }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: Self.layerFormat, width: width, height: height, mipmapped: false)
-        descriptor.usage = .renderTarget
         #if targetEnvironment(simulator)
+        // Stored so the composite pass can sample it as a texture.
+        descriptor.usage = [.renderTarget, .shaderRead]
         descriptor.storageMode = .private
         #else
+        descriptor.usage = .renderTarget
         descriptor.storageMode = .memoryless
         #endif
         layerTexture = device?.makeTexture(descriptor: descriptor)
@@ -1139,6 +1142,7 @@ final class ChartRenderCore: @unchecked Sendable {
     /// Records the frame's draws through API-neutral closures, shared by the Metal 4 and simulator paths.
     /// draw takes (primitive, vertexStart, vertexCount, instanceCount, baseInstance).
     private func encodeDraws(_ frame: Frame?, pipelines: Pipelines,
+                             drawsLineLayer: Bool = true,
                              setPipeline: (any MTLRenderPipelineState) -> Void,
                              draw: (MTLPrimitiveType, Int, Int, Int, Int) -> Void) {
         guard let frame else { return }
@@ -1165,8 +1169,11 @@ final class ChartRenderCore: @unchecked Sendable {
             draw(.triangle, 0, 6, 1, frame.gridCount)
         }
         if hasLine {
-            setPipeline(pipelines.line)
-            draw(.triangle, 0, 6, points.count - 1, points.lowerBound)
+            // On the simulator the line layer was already rendered in its own pass.
+            if drawsLineLayer {
+                setPipeline(pipelines.line)
+                draw(.triangle, 0, 6, points.count - 1, points.lowerBound)
+            }
             setPipeline(pipelines.composite)
             draw(.triangle, 0, 3, 1, 0)
         }
@@ -1210,16 +1217,38 @@ final class ChartRenderCore: @unchecked Sendable {
 
         #if targetEnvironment(simulator)
         guard let commandBuffer = queue.makeCommandBuffer() else { return false }
+        let hasLine = frame.map { $0.lineRange.count >= 2 } ?? false
+
+        // Pass 1 (only when a line series is visible): line + glow into the stored layer texture.
+        if hasLine, let frame {
+            let layerPass = MTLRenderPassDescriptor()
+            layerPass.colorAttachments[0].texture = layer
+            layerPass.colorAttachments[0].loadAction = .clear
+            layerPass.colorAttachments[0].storeAction = .store
+            layerPass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+            if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: layerPass) {
+                encoder.setViewport(viewport)
+                encoder.setVertexBuffer(frame.buffer, offset: 0, index: 0)
+                encoder.setVertexBuffer(frame.lineBuffer, offset: 0, index: 2)
+                encoder.setVertexBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
+                encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
+                encoder.setRenderPipelineState(pipelines.line)
+                let points = frame.lineRange
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: points.count - 1, baseInstance: points.lowerBound)
+                encoder.endEncoding()
+            }
+        }
+
+        // Pass 2: grid, fill, volume, candles, price line on the drawable, then composite the line layer.
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = clear
-        pass.colorAttachments[1].texture = layer
-        pass.colorAttachments[1].loadAction = .clear
-        pass.colorAttachments[1].storeAction = .dontCare
-        pass.colorAttachments[1].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
+            if hasLine {
+                encoder.setFragmentTexture(layer, index: 0)
+            }
             encoder.setViewport(viewport)
             if let frame {
                 encoder.setVertexBuffer(frame.buffer, offset: 0, index: 0)
@@ -1230,7 +1259,7 @@ final class ChartRenderCore: @unchecked Sendable {
                 encoder.setVertexBuffer(frame.volumeBuffer, offset: 0, index: 5)
                 encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
             }
-            encodeDraws(frame, pipelines: pipelines,
+            encodeDraws(frame, pipelines: pipelines, drawsLineLayer: false,
                         setPipeline: { encoder.setRenderPipelineState($0) },
                         draw: { encoder.drawPrimitives(type: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
             encoder.endEncoding()
