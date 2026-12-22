@@ -68,6 +68,20 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
         #expect(model.candles.count == 5)
     }
 
+    @Test func candleBufferUpdatesIncrementallyAndRespectsCap() async {
+        let data = (0..<5_050).map { candle($0, close: 100 + Double($0)) }
+        let source = FakeSource(name: "replay", symbols: [MarketSymbol("BTC")], candles: data)
+        let model = ChartModel(sourceKind: .replay, makeSource: { _ in source })
+        model.start()
+        await wait(200)
+        #expect(model.candleCount == 5_000)
+        #expect(model.candleBuffer.count == 5_000)
+        #expect(model.candleVersion > 0)
+        #expect(model.lastPrice == 5_149.0)
+        #expect(model.candleBuffer.first?.close == 150.0)
+        #expect(model.candleBuffer.last?.close == 5_149.0)
+    }
+
     @Test func mergesUpdatesAndOutOfOrderCandles() async {
         let data = [candle(0), candle(1), candle(2), candle(1, close: 111), candle(3), candle(3, close: 90)]
         let source = FakeSource(name: "replay", symbols: [MarketSymbol("BTC")], candles: data)

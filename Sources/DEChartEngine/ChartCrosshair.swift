@@ -125,6 +125,7 @@ final class CrosshairState {
 /// Draws dashed crosshair hairlines, price/time axis pills, and the top-left OHLCV readout bar.
 struct CrosshairOverlay: View {
     let candles: [ChartCandle]
+    var candleBuffer: ChartCandleBuffer? = nil
     let lineValues: [Double]?
     let series: ChartSeries
     let viewport: ChartViewport
@@ -136,27 +137,43 @@ struct CrosshairOverlay: View {
     let title: String?
     let onCrosshairChange: ((ChartCrosshairPoint?) -> Void)?
 
+    private func readCandles<R>(_ body: ([ChartCandle]) -> R) -> R {
+        if let candleBuffer { return candleBuffer.withCandles(body) }
+        return body(candles)
+    }
+
     private var priceRange: (min: Double, max: Double)? {
         if let lo = liveState.snapshot.axisMin, let hi = liveState.snapshot.axisMax, hi > lo {
             return (lo, hi)
         }
-        let count = max(candles.count, lineValues?.count ?? 0)
-        let (lo, hi) = viewport.visibleRange(candleCount: count)
-        let line: [Double]? = series.contains(.line) ? (lineValues ?? candles.map(\.close)) : nil
-        return ChartViewport.valueRange(candles: series.contains(.candles) ? candles : [], line: line, lo: lo, hi: hi)
+        return readCandles { c in
+            let count = max(c.count, lineValues?.count ?? 0)
+            let (lo, hi) = viewport.visibleRange(candleCount: count)
+            let line: [Double]? = series.contains(.line) ? (lineValues ?? c.map(\.close)) : nil
+            return ChartViewport.valueRange(candles: series.contains(.candles) ? c : [], line: line, lo: lo, hi: hi)
+        }
     }
 
     private var point: ChartCrosshairPoint? {
         guard let loc = crosshairState.location, let range = priceRange else { return nil }
-        return ChartCrosshair.hitTest(location: loc, size: size, candles: candles, viewport: viewport, priceRange: range)
+        return readCandles { c in
+            ChartCrosshair.hitTest(location: loc, size: size, candles: c, viewport: viewport, priceRange: range)
+        }
     }
 
     private var visibleTimeSpan: TimeInterval {
-        guard candles.count >= 2 else { return 3600 }
-        let (lo, hi) = viewport.visibleRange(candleCount: candles.count)
-        let i0 = min(max(Int(lo.rounded(.down)), 0), candles.count - 1)
-        let i1 = min(max(Int(hi.rounded(.up)), 0), candles.count - 1)
-        return abs(candles[i1].time.timeIntervalSince(candles[i0].time))
+        readCandles { c in
+            guard c.count >= 2 else { return 3600 }
+            let (lo, hi) = viewport.visibleRange(candleCount: c.count)
+            let i0 = min(max(Int(lo.rounded(.down)), 0), c.count - 1)
+            let i1 = min(max(Int(hi.rounded(.up)), 0), c.count - 1)
+            return abs(c[i1].time.timeIntervalSince(c[i0].time))
+        }
+    }
+
+    private var latestCandle: ChartCandle? {
+        if let candleBuffer { return candleBuffer.last }
+        return candles.last
     }
 
     var body: some View {
@@ -216,7 +233,7 @@ struct CrosshairOverlay: View {
             }
 
             // Top-left OHLCV + Volume readout bar (hovered candle, or latest candle when idle)
-            if effects.bool("crosshair", "readout"), let display = active?.candle ?? candles.last {
+            if effects.bool("crosshair", "readout"), let display = active?.candle ?? latestCandle {
                 OHLCVReadoutBar(title: title, candle: display, span: span, up: style.up, down: style.down)
                     .padding(.top, 8)
                     .padding(.leading, 10)

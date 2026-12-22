@@ -6,6 +6,8 @@ import SwiftUI
 /// Drag to pan, pinch (or scroll vertically on macOS) to zoom, double-click / double-tap to jump back to live.
 public struct ChartView: View {
     private let candles: [ChartCandle]
+    private let candleBuffer: ChartCandleBuffer?
+    private let candleVersion: UInt64
     private let lineValues: [Double]?
     private let series: ChartSeries
     private let effects: ChartEffects
@@ -32,6 +34,8 @@ public struct ChartView: View {
                 effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
                 title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
         self.candles = candles
+        self.candleBuffer = nil
+        self.candleVersion = 0
         self.lineValues = lineValues
         self.series = series
         self.effects = effects
@@ -46,6 +50,42 @@ public struct ChartView: View {
                 series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
                 title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
         self.candles = candles
+        self.candleBuffer = nil
+        self.candleVersion = 0
+        self.lineValues = lineValues
+        self.series = series
+        self.effects = effects
+        self.style = style
+        self.title = title
+        self.onCrosshairChange = onCrosshairChange
+        self.externalViewport = viewport
+    }
+
+    /// Creates a chart backed by a zero-copy `ChartCandleBuffer`. Pass the buffer's current `version` so
+    /// SwiftUI updates only when the buffer changes, without copying the candle array.
+    public init(candleBuffer: ChartCandleBuffer, version: UInt64, lineValues: [Double]? = nil,
+                series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
+                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
+        self.candles = []
+        self.candleBuffer = candleBuffer
+        self.candleVersion = version
+        self.lineValues = lineValues
+        self.series = series
+        self.effects = effects
+        self.style = style
+        self.title = title
+        self.onCrosshairChange = onCrosshairChange
+        self.externalViewport = nil
+    }
+
+    /// Creates a chart backed by a zero-copy `ChartCandleBuffer` with an external `viewport` binding.
+    public init(candleBuffer: ChartCandleBuffer, version: UInt64, viewport: Binding<ChartViewport>,
+                lineValues: [Double]? = nil, series: ChartSeries = .candles, effects: ChartEffects = .standard,
+                style: ChartStyle = ChartStyle(), title: String? = nil,
+                onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
+        self.candles = []
+        self.candleBuffer = candleBuffer
+        self.candleVersion = version
         self.lineValues = lineValues
         self.series = series
         self.effects = effects
@@ -62,7 +102,7 @@ public struct ChartView: View {
         }
     }
 
-    private var sampleCount: Int { max(candles.count, lineValues?.count ?? 0) }
+    private var sampleCount: Int { max(candleBuffer?.count ?? candles.count, lineValues?.count ?? 0) }
 
     public var body: some View {
         GeometryReader { geo in
@@ -98,11 +138,13 @@ public struct ChartView: View {
                     if effects.isEnabled("live") && effects.float("live", "axisSmoothing") > 0 {
                         // Follows the render thread's eased price range, redrawing only when its snapshot changes,
                         // so labels move with the grid and an idle chart does no per-frame work.
-                        LiveAxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                        LiveAxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
+                                       lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
                                        showsPrice: style.showsPriceLabels,
                                        showsTime: style.showsTimeLabels && effects.isEnabled("grid"), liveState: liveState)
                     } else {
-                        AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                        AxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
+                                   lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
                                    showsPrice: style.showsPriceLabels,
                                    showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
                             .equatable()
@@ -116,7 +158,7 @@ public struct ChartView: View {
                 .overlay {
                     if style.showsCrosshair && effects.isEnabled("crosshair") {
                         CrosshairOverlay(
-                            candles: candles, lineValues: lineValues, series: series,
+                            candles: candles, candleBuffer: candleBuffer, lineValues: lineValues, series: series,
                             viewport: viewport, size: geo.size, style: style, effects: effects,
                             liveState: liveState, crosshairState: crosshairState,
                             title: title, onCrosshairChange: onCrosshairChange
@@ -149,7 +191,8 @@ public struct ChartView: View {
     }
 
     private var content: ChartContent {
-        ChartContent(candles: candles, lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState)
+        ChartContent(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
+                     lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState)
     }
 
     private var viewportBinding: Binding<ChartViewport> {
@@ -166,6 +209,8 @@ public struct ChartView: View {
 /// change (a new price, or the axis still easing), never on a timer.
 struct LiveAxisLabels: View {
     let candles: [ChartCandle]
+    var candleBuffer: ChartCandleBuffer? = nil
+    var candleVersion: UInt64 = 0
     let lineValues: [Double]?
     let series: ChartSeries
     let viewport: ChartViewport
@@ -179,7 +224,8 @@ struct LiveAxisLabels: View {
 
     var body: some View {
         let _ = revision
-        AxisLabels(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size,
+        AxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
+                   lineValues: lineValues, series: series, viewport: viewport, size: size,
                    showsPrice: showsPrice, showsTime: showsTime, liveState: liveState, cache: cache)
             .onAppear {
                 guard observer == nil else { return }
@@ -201,26 +247,47 @@ final class AxisCache {
         var hi: Double
         var size: CGSize
         var series: ChartSeries
+        var bufferID: ObjectIdentifier?
+        var bufferVersion: UInt64
         var candles: [ChartCandle]
         var lineValues: [Double]?
 
         static func == (a: Key, b: Key) -> Bool {
-            a.range?.0 == b.range?.0 && a.range?.1 == b.range?.1 && a.lo == b.lo && a.hi == b.hi && a.size == b.size
-                && a.series == b.series && a.candles == b.candles && a.lineValues == b.lineValues
+            guard a.range?.0 == b.range?.0 && a.range?.1 == b.range?.1 && a.lo == b.lo && a.hi == b.hi && a.size == b.size
+                    && a.series == b.series && a.lineValues == b.lineValues else { return false }
+            if a.bufferID != nil || b.bufferID != nil {
+                return a.bufferID == b.bufferID && a.bufferVersion == b.bufferVersion
+            }
+            return a.candles == b.candles
         }
     }
     private var key: Key?
     private var value: GridAxes?
     private(set) var computations = 0
 
-    fileprivate func axes(range: (min: Double, max: Double)?, candles: [ChartCandle], lineValues: [Double]?, series: ChartSeries,
+    fileprivate func axes(range: (min: Double, max: Double)?, candles: [ChartCandle], candleBuffer: ChartCandleBuffer? = nil,
+                          candleVersion: UInt64 = 0, lineValues: [Double]?, series: ChartSeries,
                           lo: Double, hi: Double, size: CGSize, viewport: ChartViewport) -> GridAxes? {
-        let k = Key(range: range.map { ($0.min, $0.max) }, lo: lo, hi: hi, size: size, series: series, candles: candles, lineValues: lineValues)
+        let k = Key(
+            range: range.map { ($0.min, $0.max) },
+            lo: lo, hi: hi, size: size, series: series,
+            bufferID: candleBuffer.map(ObjectIdentifier.init),
+            bufferVersion: candleVersion,
+            candles: candleBuffer == nil ? candles : [],
+            lineValues: lineValues
+        )
         if let key, key == k { return value }
         computations += 1
         key = k
-        value = range.map { GridAxes.make(range: $0, candles: candles, lo: lo, hi: hi, size: size) }
-            ?? GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
+        if let candleBuffer {
+            value = candleBuffer.withCandles { c in
+                range.map { GridAxes.make(range: $0, candles: c, lo: lo, hi: hi, size: size) }
+                    ?? GridAxes.make(candles: c, lineValues: lineValues, series: series, viewport: viewport, size: size)
+            }
+        } else {
+            value = range.map { GridAxes.make(range: $0, candles: candles, lo: lo, hi: hi, size: size) }
+                ?? GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
+        }
         return value
     }
 }
@@ -229,6 +296,8 @@ final class AxisCache {
 /// ticks the renderer uses for the grid.
 struct AxisLabels: View, Equatable {
     let candles: [ChartCandle]
+    var candleBuffer: ChartCandleBuffer? = nil
+    var candleVersion: UInt64 = 0
     let lineValues: [Double]?
     let series: ChartSeries
     let viewport: ChartViewport
@@ -241,21 +310,35 @@ struct AxisLabels: View, Equatable {
     var cache: AxisCache? = nil
 
     nonisolated static func == (a: AxisLabels, b: AxisLabels) -> Bool {
-        a.candles == b.candles && a.lineValues == b.lineValues && a.series == b.series && a.viewport == b.viewport
-            && a.size == b.size && a.showsPrice == b.showsPrice && a.showsTime == b.showsTime
+        guard a.lineValues == b.lineValues && a.series == b.series && a.viewport == b.viewport
+                && a.size == b.size && a.showsPrice == b.showsPrice && a.showsTime == b.showsTime else { return false }
+        if a.candleBuffer != nil || b.candleBuffer != nil {
+            return a.candleBuffer === b.candleBuffer && a.candleVersion == b.candleVersion
+        }
+        return a.candles == b.candles
     }
 
     private var axes: GridAxes? {
+        let count = Swift.max(candleBuffer?.count ?? candles.count, lineValues?.count ?? 0)
+        let (lo, hi) = viewport.visibleRange(candleCount: count)
         if let liveState, let min = liveState.snapshot.axisMin, let max = liveState.snapshot.axisMax {
-            let count = Swift.max(candles.count, lineValues?.count ?? 0)
-            let (lo, hi) = viewport.visibleRange(candleCount: count)
-            if let cache { return cache.axes(range: (min, max), candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi, size: size, viewport: viewport) }
+            if let cache {
+                return cache.axes(range: (min, max), candles: candles, candleBuffer: candleBuffer,
+                                  candleVersion: candleVersion, lineValues: lineValues, series: series,
+                                  lo: lo, hi: hi, size: size, viewport: viewport)
+            }
+            if let candleBuffer {
+                return candleBuffer.withCandles { GridAxes.make(range: (min, max), candles: $0, lo: lo, hi: hi, size: size) }
+            }
             return GridAxes.make(range: (min, max), candles: candles, lo: lo, hi: hi, size: size)
         }
         if let cache {
-            let count = Swift.max(candles.count, lineValues?.count ?? 0)
-            let (lo, hi) = viewport.visibleRange(candleCount: count)
-            return cache.axes(range: nil, candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi, size: size, viewport: viewport)
+            return cache.axes(range: nil, candles: candles, candleBuffer: candleBuffer,
+                              candleVersion: candleVersion, lineValues: lineValues, series: series,
+                              lo: lo, hi: hi, size: size, viewport: viewport)
+        }
+        if let candleBuffer {
+            return candleBuffer.withCandles { GridAxes.make(candles: $0, lineValues: lineValues, series: series, viewport: viewport, size: size) }
         }
         return GridAxes.make(candles: candles, lineValues: lineValues, series: series, viewport: viewport, size: size)
     }
@@ -339,6 +422,8 @@ struct LastPriceLabel: View {
 /// Everything the renderer draws, passed through the representable as one value.
 struct ChartContent {
     var candles: [ChartCandle]
+    var candleBuffer: ChartCandleBuffer? = nil
+    var candleVersion: UInt64 = 0
     var lineValues: [Double]?
     var series: ChartSeries
     var effects: ChartEffects
@@ -353,7 +438,18 @@ struct ChartContent {
             ChartPerfMonitor.signposter.endInterval("Update", interval)
             if recorder.isEnabled { recorder.update(CACurrentMediaTime() - start) }
         }
-        if renderer.candles != candles { renderer.candles = candles }
+        if let candleBuffer {
+            if renderer.candleBuffer !== candleBuffer {
+                renderer.candleBuffer = candleBuffer
+            } else {
+                renderer.notifyCandleBufferChanged()
+            }
+        } else {
+            let sameStorage = renderer.candles.count == candles.count && renderer.candles.withUnsafeBufferPointer { a in
+                candles.withUnsafeBufferPointer { b in a.baseAddress == b.baseAddress }
+            }
+            if !sameStorage && renderer.candles != candles { renderer.candles = candles }
+        }
         if renderer.lineValues != lineValues { renderer.lineValues = lineValues }
         renderer.series = series
         renderer.effects = effects

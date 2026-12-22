@@ -60,7 +60,7 @@ private struct ChartPane: View {
     @Bindable var look: LookModel
 
     var body: some View {
-        ChartView(candles: model.chartCandles, viewport: $look.viewport,
+        ChartView(candleBuffer: model.candleBuffer, version: model.candleVersion, viewport: $look.viewport,
                   series: look.series, effects: look.effects, style: look.style,
                   title: "\(model.symbol.displayName) · \(model.interval.rawValue)")
             .overlay(alignment: .bottomLeading) { caption }

@@ -24,7 +24,27 @@ import simd
 /// snapshot(width:height:).
 @MainActor
 public final class ChartRenderer: NSObject, MTKViewDelegate {
-    public var candles: [ChartCandle] = [] { didSet { core.update { $0.candles = candles; $0.dataVersion &+= 1 } } }
+    public var candles: [ChartCandle] = [] { didSet { core.update { $0.candles = candles; $0.candleBuffer = nil; $0.dataVersion &+= 1 } } }
+    /// Optional reference-backed candle buffer for zero-copy incremental live updates.
+    /// When set, the renderer reads changed tails directly from the buffer instead of copying `candles`.
+    public var candleBuffer: ChartCandleBuffer? {
+        didSet {
+            let buffer = candleBuffer
+            let version = buffer?.version ?? 0
+            core.update { $0.candleBuffer = buffer; $0.candleBufferVersion = version; $0.dataVersion &+= 1 }
+        }
+    }
+    /// Notifies the renderer that `candleBuffer` has a new version without replacing the buffer reference.
+    public func notifyCandleBufferChanged() {
+        guard let buffer = candleBuffer else { return }
+        let version = buffer.version
+        core.update {
+            if $0.candleBufferVersion != version {
+                $0.candleBufferVersion = version
+                $0.dataVersion &+= 1
+            }
+        }
+    }
     /// Values for the line series, aligned with candle indices. nil uses the candle closes.
     public var lineValues: [Double]? { didSet { core.update { $0.lineValues = lineValues; $0.dataVersion &+= 1 } } }
     public var series: ChartSeries = .candles { didSet { core.update { $0.series = series } } }
@@ -35,13 +55,25 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public var liveState: ChartLiveState? { didSet { core.update { $0.liveState = liveState } } }
     /// Set when setup failed (for example on a GPU without Metal 4).
     public var setupError: String? { core.setupError }
+    /// Startup timing and source diagnostics for shader library and pipeline compilation.
+    public var shaderDiagnostics: ChartShaderDiagnostics? { core.shaderDiagnostics }
 
     public static let pixelFormat = ChartRenderCore.pixelFormat
 
-    let core = ChartRenderCore()
+    let core: ChartRenderCore
     private var displayLink: ChartDisplayLinkDriver?
 
     public override init() {
+        self.core = ChartRenderCore()
+        super.init()
+    }
+
+    init(useInMemoryShaderCache: Bool, pipelineCacheDirectory: URL?, metallibURL: URL? = nil) {
+        self.core = ChartRenderCore(
+            useInMemoryShaderCache: useInMemoryShaderCache,
+            pipelineCacheDirectory: pipelineCacheDirectory,
+            metallibURL: metallibURL
+        )
         super.init()
     }
 
@@ -129,6 +161,8 @@ enum RendererError: Error {
 /// What the main thread hands the render thread. Arrays are copy-on-write, so a copy is cheap.
 struct RenderInputs: Sendable {
     var candles: [ChartCandle] = []
+    var candleBuffer: ChartCandleBuffer?
+    var candleBufferVersion: UInt64 = 0
     var lineValues: [Double]?
     var series: ChartSeries = .candles
     var effects: ChartEffects = .standard
@@ -309,6 +343,7 @@ final class ChartRenderCore: @unchecked Sendable {
 
     private(set) var device: (any MTLDevice)?
     private(set) var setupError: String?
+    private(set) var shaderDiagnostics: ChartShaderDiagnostics?
     #if targetEnvironment(simulator)
     // The iOS Simulator has no Metal 4 command model; it uses the classic queue so the app still runs there.
     private var queue: (any MTLCommandQueue)?
@@ -347,6 +382,8 @@ final class ChartRenderCore: @unchecked Sendable {
 
     // CPU copy of what's uploaded, the base the GPU values are relative to, and min/max indexes.
     private var dataVersion = -1
+    private var syncedBufferID: ObjectIdentifier?
+    private var syncedBufferVersion: UInt64 = 0
     private var candles: [ChartCandle] = []
     private var line: [Double] = []
     private var base: Double = 0
@@ -355,8 +392,16 @@ final class ChartRenderCore: @unchecked Sendable {
     private var volumeRanges = RangeIndex()
     private var grid: (key: GridKey, lines: [GridLineInstance])?
 
-    init() {
-        setUp()
+    init(
+        useInMemoryShaderCache: Bool = true,
+        pipelineCacheDirectory: URL? = ShaderLibrary.defaultPipelineCacheDirectory,
+        metallibURL: URL? = nil
+    ) {
+        setUp(
+            useInMemoryShaderCache: useInMemoryShaderCache,
+            pipelineCacheDirectory: pipelineCacheDirectory,
+            metallibURL: metallibURL
+        )
     }
 
     var isReady: Bool { pipelines != nil }
@@ -385,7 +430,11 @@ final class ChartRenderCore: @unchecked Sendable {
 
     // MARK: Setup
 
-    private func setUp() {
+    private func setUp(
+        useInMemoryShaderCache: Bool,
+        pipelineCacheDirectory: URL?,
+        metallibURL: URL?
+    ) {
         guard let device = MTLCreateSystemDefaultDevice() else {
             setupError = "No Metal device"
             return
@@ -393,7 +442,13 @@ final class ChartRenderCore: @unchecked Sendable {
         self.device = device
         do {
             frameEvent = device.makeSharedEvent()
-            let library = try ShaderLibrary.make(device: device)
+            let tLib0 = CACurrentMediaTime()
+            let loaded = try ShaderLibrary.make(
+                device: device,
+                metallibURL: metallibURL,
+                useInMemoryCache: useInMemoryShaderCache
+            )
+            let libMs = (CACurrentMediaTime() - tLib0) * 1000.0
             #if targetEnvironment(simulator)
             guard let queue = device.makeCommandQueue() else { throw RendererError.setup("command queue") }
             self.queue = queue
@@ -415,20 +470,78 @@ final class ChartRenderCore: @unchecked Sendable {
             self.queue = queue
             self.commandBuffer = commandBuffer
             #endif
-            pipelines = try makePipelines(device: device, library: library)
+            let tPipe0 = CACurrentMediaTime()
+            let (builtPipelines, archiveHit, archivePath) = try makePipelines(
+                device: device,
+                library: loaded.library,
+                fingerprint: loaded.fingerprint,
+                cacheDirectory: pipelineCacheDirectory
+            )
+            let pipeMs = (CACurrentMediaTime() - tPipe0) * 1000.0
+            pipelines = builtPipelines
+            shaderDiagnostics = ChartShaderDiagnostics(
+                source: loaded.source,
+                libraryLoadMs: libMs,
+                pipelineLoadMs: pipeMs,
+                binaryArchiveHit: archiveHit,
+                binaryArchivePath: archivePath,
+                inMemoryCacheHit: loaded.inMemoryCacheHit
+            )
         } catch {
             setupError = String(describing: error)
             print("DEChartEngine: renderer setup failed: \(error)")
         }
     }
 
-    private func makePipelines(device: any MTLDevice, library: any MTLLibrary) throws -> Pipelines {
+    private func makePipelines(
+        device: any MTLDevice,
+        library: any MTLLibrary,
+        fingerprint: String,
+        cacheDirectory: URL?
+    ) throws -> (Pipelines, Bool, String?) {
+        let archiveURL = cacheDirectory.map {
+            ShaderLibrary.pipelineArchiveURL(
+                directory: $0,
+                fingerprint: fingerprint,
+                device: device,
+                pixelFormat: Self.pixelFormat,
+                layerFormat: Self.layerFormat
+            )
+        }
         #if targetEnvironment(simulator)
+        var binaryArchive: (any MTLBinaryArchive)?
+        var archiveHit = false
+        var shouldSerialize = false
+        if let archiveURL {
+            if FileManager.default.fileExists(atPath: archiveURL.path) {
+                if ShaderLibrary.verifyArchiveIntegrity(at: archiveURL) {
+                    let desc = MTLBinaryArchiveDescriptor()
+                    desc.url = archiveURL
+                    if let loaded = try? device.makeBinaryArchive(descriptor: desc) {
+                        binaryArchive = loaded
+                        archiveHit = true
+                    } else {
+                        ShaderLibrary.removeArchive(at: archiveURL)
+                    }
+                } else {
+                    ShaderLibrary.removeArchive(at: archiveURL)
+                }
+            }
+            if binaryArchive == nil {
+                if let empty = try? device.makeBinaryArchive(descriptor: MTLBinaryArchiveDescriptor()) {
+                    binaryArchive = empty
+                    shouldSerialize = true
+                }
+            }
+        }
         func make(_ name: String, _ vertex: String, _ fragment: String, _ blend0: Blend, _ blend1: Blend) throws -> any MTLRenderPipelineState {
             let d = MTLRenderPipelineDescriptor()
             d.label = name
             d.vertexFunction = library.makeFunction(name: vertex)
             d.fragmentFunction = library.makeFunction(name: fragment)
+            if let binaryArchive {
+                d.binaryArchives = [binaryArchive]
+            }
             for (i, (format, blend)) in [(Self.pixelFormat, blend0), (Self.layerFormat, blend1)].enumerated() {
                 let a = d.colorAttachments[i]!
                 a.pixelFormat = format
@@ -447,10 +560,60 @@ final class ChartRenderCore: @unchecked Sendable {
                     a.alphaBlendOperation = .max
                 }
             }
+            if shouldSerialize, let binaryArchive {
+                try? binaryArchive.addRenderPipelineFunctions(descriptor: d)
+            }
             return try device.makeRenderPipelineState(descriptor: d)
         }
+        let result = Pipelines(
+            candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
+            volume: try make("volume", "volume_vertex", "candle_fragment", .over, .off),
+            fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
+            line: try make("line", "line_vertex", "line_fragment", .off, .max),
+            composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
+            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+        if shouldSerialize, let binaryArchive, let archiveURL {
+            let dir = archiveURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString).metallibarchive")
+            if (try? binaryArchive.serialize(to: tmp)) != nil {
+                ShaderLibrary.commitAtomicArchive(from: tmp, to: archiveURL)
+            } else {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+        }
+        return (result, archiveHit, archiveURL?.path)
         #else
-        let compiler = try device.makeCompiler(descriptor: MTL4CompilerDescriptor())
+        var lookupArchive: (any MTL4Archive)?
+        var archiveHit = false
+        if let archiveURL, FileManager.default.fileExists(atPath: archiveURL.path) {
+            if ShaderLibrary.verifyArchiveIntegrity(at: archiveURL),
+               let loaded = try? device.makeArchive(url: archiveURL) {
+                lookupArchive = loaded
+                archiveHit = true
+            } else {
+                ShaderLibrary.removeArchive(at: archiveURL)
+            }
+        }
+
+        let compilerDescriptor = MTL4CompilerDescriptor()
+        var serializer: (any MTL4PipelineDataSetSerializer)?
+        if !archiveHit, archiveURL != nil {
+            let serDesc = MTL4PipelineDataSetSerializerDescriptor()
+            serDesc.configuration = .captureBinaries
+            serializer = device.makePipelineDataSetSerializer(descriptor: serDesc)
+            compilerDescriptor.pipelineDataSetSerializer = serializer
+        }
+        let compiler = try device.makeCompiler(descriptor: compilerDescriptor)
+        let taskOptions: MTL4CompilerTaskOptions?
+        if let lookupArchive {
+            let opts = MTL4CompilerTaskOptions()
+            opts.lookupArchives = [lookupArchive]
+            taskOptions = opts
+        } else {
+            taskOptions = nil
+        }
+
         func function(_ name: String) -> MTL4LibraryFunctionDescriptor {
             let f = MTL4LibraryFunctionDescriptor()
             f.library = library
@@ -480,16 +643,27 @@ final class ChartRenderCore: @unchecked Sendable {
                     a.alphaBlendOperation = .max
                 }
             }
-            return try compiler.makeRenderPipelineState(descriptor: d)
+            return try compiler.makeRenderPipelineState(descriptor: d, compilerTaskOptions: taskOptions)
         }
-        #endif
-        return Pipelines(
+        let result = Pipelines(
             candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
             volume: try make("volume", "volume_vertex", "candle_fragment", .over, .off),
             fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
             line: try make("line", "line_vertex", "line_fragment", .off, .max),
             composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
             grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+        if let serializer, let archiveURL {
+            let dir = archiveURL.deletingLastPathComponent()
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let tmp = dir.appendingPathComponent(".tmp-\(UUID().uuidString).mtl4archive")
+            if (try? serializer.serializeAsArchiveAndFlush(url: tmp)) != nil {
+                ShaderLibrary.commitAtomicArchive(from: tmp, to: archiveURL)
+            } else {
+                try? FileManager.default.removeItem(at: tmp)
+            }
+        }
+        return (result, archiveHit, archiveURL?.path)
+        #endif
     }
 
     // MARK: Rendering entry points
@@ -566,11 +740,44 @@ final class ChartRenderCore: @unchecked Sendable {
     private func syncData(_ state: RenderInputs) {
         guard state.dataVersion != dataVersion else { return }
         dataVersion = state.dataVersion
-        let newLine = state.lineValues ?? state.candles.map(\.close)
-        let candleStart = Self.firstDifference(candles, state.candles)
-        let lineStart = Self.firstDifference(line, newLine)
-        candles = state.candles
-        line = newLine
+
+        let candleStart: Int
+        if let buffer = state.candleBuffer {
+            let bufferID = ObjectIdentifier(buffer)
+            let since = (syncedBufferID == bufferID) ? syncedBufferVersion : 0
+            if let sync = buffer.sync(since: since, into: &candles) {
+                syncedBufferID = bufferID
+                syncedBufferVersion = sync.version
+                candleStart = sync.dirtyFrom
+            } else {
+                syncedBufferID = bufferID
+                candleStart = candles.count
+            }
+        } else {
+            syncedBufferID = nil
+            syncedBufferVersion = 0
+            candleStart = Self.firstDifference(candles, state.candles)
+            candles = state.candles
+        }
+
+        let lineStart: Int
+        if let customLine = state.lineValues {
+            lineStart = Self.firstDifference(line, customLine)
+            line = customLine
+        } else {
+            // Update only the changed tail of closes instead of allocating a fresh 5,000-Double array per tick.
+            let start = min(candleStart, line.count, candles.count)
+            if start < line.count {
+                line.removeSubrange(start...)
+            }
+            if start < candles.count {
+                line.reserveCapacity(candles.count)
+                for i in start..<candles.count {
+                    line.append(candles[i].close)
+                }
+            }
+            lineStart = start
+        }
 
         // Rebase when the data is replaced from the start, or drifts far from the base.
         var rebase = candleStart == 0 && lineStart == 0
