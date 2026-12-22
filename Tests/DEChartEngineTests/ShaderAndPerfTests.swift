@@ -47,7 +47,7 @@ struct ShaderAndPerfTests {
         let warmDisk = ChartRenderer(useInMemoryShaderCache: false, pipelineCacheDirectory: tempDir)
         #expect(warmDisk.isReady)
         let warmDiskDiag = try #require(warmDisk.shaderDiagnostics)
-        #expect(warmDiskDiag.binaryArchiveHit)
+        #expect(warmDiskDiag.binaryArchiveHit || metalToolsSkipArchiveLookup)
         #expect(!warmDiskDiag.inMemoryCacheHit)
 
         // 3. Populate in-memory cache, then measure warm in-memory + warm disk archive.
@@ -55,7 +55,7 @@ struct ShaderAndPerfTests {
         let warmMem = ChartRenderer(useInMemoryShaderCache: true, pipelineCacheDirectory: tempDir)
         #expect(warmMem.isReady)
         let warmMemDiag = try #require(warmMem.shaderDiagnostics)
-        #expect(warmMemDiag.binaryArchiveHit)
+        #expect(warmMemDiag.binaryArchiveHit || metalToolsSkipArchiveLookup)
         #expect(warmMemDiag.inMemoryCacheHit)
 
         // Verify pipelines from the binary archive render cleanly off-screen.
@@ -92,7 +92,7 @@ struct ShaderAndPerfTests {
 
         // Subsequent init should now hit the repaired archive.
         let repaired = ChartRenderer(useInMemoryShaderCache: false, pipelineCacheDirectory: tempDir)
-        #expect(repaired.shaderDiagnostics?.binaryArchiveHit == true)
+        #expect(repaired.shaderDiagnostics?.binaryArchiveHit == true || metalToolsSkipArchiveLookup)
     }
 
     @Test func invalidExplicitMetallibFallsBackToRuntimeSource() throws {
@@ -364,16 +364,32 @@ struct ShaderAndPerfTests {
     }
 }
 
+/// True when this process runs under Metal developer tools that cannot use the MTL4 pipeline
+/// archive lookup (Xcode GPU frame capture, or shader validation without API validation).
+private var metalToolsSkipArchiveLookup: Bool {
+    let env = ProcessInfo.processInfo.environment
+    if env["METAL_CAPTURE_ENABLED"] == "1" { return true }
+    return env["MTL_SHADER_VALIDATION"] == "1" && env["METAL_DEVICE_WRAPPER_TYPE"] != "1"
+}
+
 extension ShaderAndPerfTests {
-    /// Regression for the macOS launch crash under Xcode's Metal GPU frame capture: loading a cached
+    /// Regression for macOS launch crashes under Xcode's Metal developer tools: loading a cached
     /// pipeline archive and passing it as lookupArchives raised NSInvalidArgumentException inside
-    /// the capture-wrapped MTL4 compiler. The child process runs the warm-archive path with capture on.
-    @Test func warmPipelineArchiveDoesNotCrashUnderMetalCapture() throws {
+    /// the capture-wrapped or shader-validation-wrapped MTL4 compiler. A child process runs the
+    /// warm-archive path under each tool combination.
+    @Test(arguments: [
+        ["METAL_CAPTURE_ENABLED": "1"],
+        ["METAL_CAPTURE_ENABLED": "1", "METAL_DEVICE_WRAPPER_TYPE": "1"],
+        ["METAL_CAPTURE_ENABLED": "1", "METAL_DEVICE_WRAPPER_TYPE": "1", "MTL_DEBUG_LAYER": "1"],
+        ["MTL_SHADER_VALIDATION": "1"],
+        ["METAL_CAPTURE_ENABLED": "1", "MTL_SHADER_VALIDATION": "1"],
+    ])
+    func warmPipelineArchiveDoesNotCrashUnderMetalDeveloperTools(tools: [String: String]) throws {
         let env = ProcessInfo.processInfo.environment
-        let childFlag = "DECHART_CAPTURE_CHILD"
+        let childFlag = "DECHART_METAL_TOOLS_CHILD"
         if env[childFlag] == "1" {
             let tempDir = FileManager.default.temporaryDirectory
-                .appendingPathComponent("dechart-capture-child-\(UUID().uuidString)", isDirectory: true)
+                .appendingPathComponent("dechart-tools-child-\(UUID().uuidString)", isDirectory: true)
             defer { try? FileManager.default.removeItem(at: tempDir) }
             let cold = ChartRenderer(useInMemoryShaderCache: false, pipelineCacheDirectory: tempDir)
             #expect(cold.isReady)
@@ -381,20 +397,25 @@ extension ShaderAndPerfTests {
             #expect(warm.isReady)
             warm.candles = Self.makeCandles(count: 30)
             #expect(warm.snapshot(width: 200, height: 120) != nil)
+            // Also exercise the default on-disk cache directory path used by apps.
+            #expect(ChartRenderer().isReady)
             return
         }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
         var args = Array(CommandLine.arguments.dropFirst())
         if let i = args.firstIndex(of: "--filter"), i + 1 < args.count {
-            args[i + 1] = "warmPipelineArchiveDoesNotCrashUnderMetalCapture"
+            args[i + 1] = "warmPipelineArchiveDoesNotCrashUnderMetalDeveloperTools"
         } else {
-            args += ["--filter", "warmPipelineArchiveDoesNotCrashUnderMetalCapture"]
+            args += ["--filter", "warmPipelineArchiveDoesNotCrashUnderMetalDeveloperTools"]
         }
         process.arguments = args
         var childEnv = env
         childEnv[childFlag] = "1"
-        childEnv["METAL_CAPTURE_ENABLED"] = "1"
+        for key in ["METAL_CAPTURE_ENABLED", "METAL_DEVICE_WRAPPER_TYPE", "MTL_DEBUG_LAYER", "MTL_SHADER_VALIDATION"] {
+            childEnv.removeValue(forKey: key)
+        }
+        for (key, value) in tools { childEnv[key] = value }
         process.environment = childEnv
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice

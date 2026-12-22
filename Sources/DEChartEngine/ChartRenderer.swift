@@ -624,14 +624,18 @@ final class ChartRenderCore: @unchecked Sendable {
         }
         let compiler = try device.makeCompiler(descriptor: compilerDescriptor)
         let taskOptions: MTL4CompilerTaskOptions?
-        // Xcode runs Debug builds with Metal GPU frame capture (GPUToolsCapture) injected, which
-        // wraps the MTL4 compiler in CaptureMTL4Compiler. Under that wrapper the driver converts
+        // Xcode runs Debug builds with Metal developer tools injected: GPU frame capture
+        // (GPUToolsCapture, compiler wrapped in CaptureMTL4Compiler) and, when enabled, Metal shader
+        // validation (MetalTools, MTL4GPUDebugCompiler). Under those wrappers the driver converts
         // lookupArchives into an array containing nil and raises NSInvalidArgumentException
-        // ("-[__NSArrayM insertObject:atIndex:]: object cannot be nil"), which AppKit turns into a
-        // launch crash. Skip the archive lookup while capture is active and compile the pipelines
-        // normally; builds run outside Xcode keep the archive fast path.
-        let captureActive = String(describing: type(of: compiler)).hasPrefix("Capture")
-        if let lookupArchive, !captureActive {
+        // ("-[__NSArrayM insertObject:atIndex:]: object cannot be nil"), which crashes the app when
+        // the chart view is created. Use the archive lookup only with the driver's own compiler;
+        // otherwise compile the pipelines normally. Builds run outside Xcode keep the fast path.
+        // Known wrappers that break the lookup: CaptureMTL4Compiler and MTL4GPUDebugCompiler.
+        // MTL4DebugCompiler (API validation only) handles lookupArchives correctly.
+        let compilerType = String(describing: type(of: compiler))
+        let lookupArchiveSafe = !(compilerType.contains("Capture") || compilerType.contains("GPUDebug"))
+        if let lookupArchive, lookupArchiveSafe {
             let opts = MTL4CompilerTaskOptions()
             opts.lookupArchives = [lookupArchive]
             taskOptions = opts
