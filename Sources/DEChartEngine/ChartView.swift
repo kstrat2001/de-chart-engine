@@ -13,6 +13,7 @@ public struct ChartView: View {
     private let effects: ChartEffects
     private let style: ChartStyle
     private let title: String?
+    private let priceLines: [ChartPriceLine]
     private let onCrosshairChange: ((ChartCrosshairPoint?) -> Void)?
     private let onFirstFramePresented: (@MainActor @Sendable () -> Void)?
     private let onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)?
@@ -35,7 +36,7 @@ public struct ChartView: View {
     ///   - onCrosshairChange: called when the hovered candle or pointer price changes.
     public init(candles: [ChartCandle], lineValues: [Double]? = nil, series: ChartSeries = .candles,
                 effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
-                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
+                title: String? = nil, priceLines: [ChartPriceLine] = [], onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
                 onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
                 onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
         self.candles = candles
@@ -46,6 +47,7 @@ public struct ChartView: View {
         self.effects = effects
         self.style = style
         self.title = title
+        self.priceLines = priceLines
         self.onCrosshairChange = onCrosshairChange
         self.onFirstFramePresented = onFirstFramePresented
         self.onRendererReady = onRendererReady
@@ -55,7 +57,7 @@ public struct ChartView: View {
     /// Creates a chart whose pan/zoom state is stored in `viewport`, so the caller can read or change it.
     public init(candles: [ChartCandle], viewport: Binding<ChartViewport>, lineValues: [Double]? = nil,
                 series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
-                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
+                title: String? = nil, priceLines: [ChartPriceLine] = [], onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
                 onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
                 onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
         self.candles = candles
@@ -66,6 +68,7 @@ public struct ChartView: View {
         self.effects = effects
         self.style = style
         self.title = title
+        self.priceLines = priceLines
         self.onCrosshairChange = onCrosshairChange
         self.onFirstFramePresented = onFirstFramePresented
         self.onRendererReady = onRendererReady
@@ -76,7 +79,7 @@ public struct ChartView: View {
     /// SwiftUI updates only when the buffer changes, without copying the candle array.
     public init(candleBuffer: ChartCandleBuffer, version: UInt64, lineValues: [Double]? = nil,
                 series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
-                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
+                title: String? = nil, priceLines: [ChartPriceLine] = [], onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
                 onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
                 onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
         self.candles = []
@@ -87,6 +90,7 @@ public struct ChartView: View {
         self.effects = effects
         self.style = style
         self.title = title
+        self.priceLines = priceLines
         self.onCrosshairChange = onCrosshairChange
         self.onFirstFramePresented = onFirstFramePresented
         self.onRendererReady = onRendererReady
@@ -96,7 +100,7 @@ public struct ChartView: View {
     /// Creates a chart backed by a zero-copy `ChartCandleBuffer` with an external `viewport` binding.
     public init(candleBuffer: ChartCandleBuffer, version: UInt64, viewport: Binding<ChartViewport>,
                 lineValues: [Double]? = nil, series: ChartSeries = .candles, effects: ChartEffects = .standard,
-                style: ChartStyle = ChartStyle(), title: String? = nil,
+                style: ChartStyle = ChartStyle(), title: String? = nil, priceLines: [ChartPriceLine] = [],
                 onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
                 onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
                 onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
@@ -108,6 +112,7 @@ public struct ChartView: View {
         self.effects = effects
         self.style = style
         self.title = title
+        self.priceLines = priceLines
         self.onCrosshairChange = onCrosshairChange
         self.onFirstFramePresented = onFirstFramePresented
         self.onRendererReady = onRendererReady
@@ -167,6 +172,21 @@ public struct ChartView: View {
                                    showsPrice: style.showsPriceLabels,
                                    showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
                             .equatable()
+                    }
+                }
+                .overlay {
+                    if !priceLines.isEmpty {
+                        PriceLinesOverlay(
+                            lines: priceLines,
+                            candles: candles,
+                            candleBuffer: candleBuffer,
+                            lineValues: lineValues,
+                            series: series,
+                            viewport: viewport,
+                            size: geo.size,
+                            showsPriceLabels: style.showsPriceLabels,
+                            liveState: liveState
+                        )
                     }
                 }
                 .overlay {
