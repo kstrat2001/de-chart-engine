@@ -56,7 +56,16 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     /// Called once on the main actor immediately after the first real chart frame commits/presents on the GPU.
     /// Useful for deferring secondary UI chrome and non-critical network work until frame 1 hits the glass.
     public var onFirstFramePresented: (@MainActor @Sendable () -> Void)? {
-        didSet { core.update { $0.onFirstFramePresented = onFirstFramePresented } }
+        didSet {
+            let callback = onFirstFramePresented
+            core.update { state in
+                if !state.didReportFirstFrame {
+                    state.onFirstFramePresented = callback
+                } else {
+                    state.onFirstFramePresented = nil
+                }
+            }
+        }
     }
     /// Set when setup failed (for example on a GPU without Metal 4).
     public var setupError: String? { core.setupError }

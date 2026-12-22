@@ -107,6 +107,14 @@ import Testing
         _ = try #require(renderer.snapshot(width: 120, height: 80))
         try await Task.sleep(for: .milliseconds(40))
         #expect(fireCount == 1)
+
+        // Reassigning onFirstFramePresented after frame 1 must not fire again.
+        renderer.onFirstFramePresented = {
+            fireCount += 1
+        }
+        _ = try #require(renderer.snapshot(width: 120, height: 80))
+        try await Task.sleep(for: .milliseconds(40))
+        #expect(fireCount == 1)
     }
 
     @Test func manualPriceRangeIsPublishedToLiveState() throws {
