@@ -147,7 +147,9 @@ enum ShaderLibrary {
         #if targetEnvironment(simulator)
         // The simulator Metal compiler may lag; allow MSL 3.2 there only.
         options.languageVersion = .version3_2
-        options.preprocessorMacros = ["DECHART_ALLOW_MSL3": NSNumber(value: 1)]
+        // DECHART_SIMULATOR switches the line layer to a stored texture + texture-sampling composite,
+        // because the simulator cannot read render targets from fragment shaders.
+        options.preprocessorMacros = ["DECHART_ALLOW_MSL3": NSNumber(value: 1), "DECHART_SIMULATOR": NSNumber(value: 1)]
         #else
         options.languageVersion = .version4_0
         #endif
@@ -224,7 +226,7 @@ enum ShaderLibrary {
         layerFormat: MTLPixelFormat
     ) -> URL {
         #if targetEnvironment(simulator)
-        let schema = "v1-sim-binarchive"
+        let schema = "v2-sim-binarchive"
         let ext = "metallibarchive"
         #else
         let schema = "v1-mtl4-archive"
