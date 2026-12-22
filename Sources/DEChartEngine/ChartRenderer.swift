@@ -591,7 +591,7 @@ final class ChartRenderCore: @unchecked Sendable {
         candleRanges.update(count: c.count, from: candleStart, low: { c[$0].low }, high: { c[$0].high })
         volumeRanges.update(count: c.count, from: candleStart, low: { _ in 0 }, high: {
             let v = c[$0].volume
-            return v.isFinite ? max(0, v) : .nan
+            return v.isFinite ? min(max(0, v), Double(Float.greatestFiniteMagnitude)) : .nan
         })
         let l = line
         lineRanges.update(count: l.count, from: lineStart, low: { l[$0] }, high: { l[$0] })
@@ -635,7 +635,7 @@ final class ChartRenderCore: @unchecked Sendable {
             let p = vb.contents().bindMemory(to: Float.self, capacity: candles.count)
             for i in volumeDirty[slot]..<candles.count {
                 let v = candles[i].volume
-                p[i] = v.isFinite ? Float(max(0, v)) : 0
+                p[i] = v.isFinite ? Float(min(max(0, v), Double(Float.greatestFiniteMagnitude))) : 0
             }
         }
         volumeDirty[slot] = Int.max
@@ -825,7 +825,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let maxVolume = (volumeEnabled && volumeOpacity > 0.001 && !visibleCandleRange.isEmpty)
             ? (volumeRanges.query(visibleCandleRange.lowerBound, visibleCandleRange.upperBound)?.max ?? 0)
             : 0
-        let volumeRange = maxVolume > 0 ? visibleCandleRange : 0..<0
+        let volumeRange = (maxVolume > 0 && data.candles != nil && data.volume != nil) ? visibleCandleRange : 0..<0
 
         // The camera: x in samples relative to an integer origin (exact in float), y relative to the data base.
         let viewportSize = SIMD2(Float(size.width), Float(size.height))

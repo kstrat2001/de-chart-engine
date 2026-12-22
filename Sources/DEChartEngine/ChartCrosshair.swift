@@ -42,7 +42,10 @@ public enum ChartCrosshair {
         priceRange: (min: Double, max: Double)
     ) -> ChartCrosshairPoint? {
         guard !candles.isEmpty,
+              size.width.isFinite, size.height.isFinite,
               size.width > 0, size.height > 0,
+              location.x.isFinite, location.y.isFinite,
+              priceRange.min.isFinite, priceRange.max.isFinite,
               priceRange.max > priceRange.min,
               location.x >= 0, location.x <= size.width,
               location.y >= 0, location.y <= size.height else {
@@ -50,7 +53,7 @@ public enum ChartCrosshair {
         }
         let (lo, hi) = viewport.visibleRange(candleCount: candles.count)
         let span = hi - lo
-        guard span > 0 else { return nil }
+        guard lo.isFinite, hi.isFinite, span.isFinite, span > 0 else { return nil }
 
         let xFrac = Double(location.x / size.width)
         let rawIndex = lo + xFrac * span - 0.5
@@ -92,10 +95,11 @@ public enum ChartCrosshair {
 
     /// Formats candle open-to-close delta and percentage change.
     public static func formatChange(open: Double, close: Double, span: Double) -> (delta: String, percent: String, isUp: Bool) {
+        guard open.isFinite, close.isFinite else { return ("—", "—", true) }
         let diff = close - open
         let isUp = diff >= 0
         let sign = isUp ? "+" : ""
-        let pct = open != 0 ? (diff / open) * 100 : 0
+        let pct = open != 0 ? (diff / abs(open)) * 100 : 0
         let delta = "\(sign)\(formatPrice(diff, span: span))"
         let percent = String(format: "%@%.2f%%", sign, pct)
         return (delta, percent, isUp)
@@ -223,6 +227,10 @@ struct CrosshairOverlay: View {
         .onChange(of: active) { _, newValue in
             onCrosshairChange?(newValue)
         }
+        .onDisappear {
+            crosshairState.location = nil
+            onCrosshairChange?(nil)
+        }
     }
 
     private static let pillBackground = Color(.sRGB, red: 0.20, green: 0.24, blue: 0.30, opacity: 0.96)
@@ -257,6 +265,8 @@ private struct OHLCVReadoutBar: View {
         }
         .font(.caption.monospacedDigit())
         .lineLimit(1)
+        .minimumScaleFactor(0.75)
+        .allowsTightening(true)
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
         .background(.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))

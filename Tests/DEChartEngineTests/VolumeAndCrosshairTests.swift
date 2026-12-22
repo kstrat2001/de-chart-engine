@@ -288,4 +288,23 @@ import simd
         #expect(!ChartCrosshair.formatTime(Date(timeIntervalSince1970: 1_700_000_000), visibleSpan: 3600).isEmpty)
         #expect(!ChartCrosshair.formatTime(Date(timeIntervalSince1970: 1_700_000_000), visibleSpan: 86_400 * 10).isEmpty)
     }
+
+    @Test func hitTestAndFormattingRejectNonFiniteInputs() {
+        let size = CGSize(width: 400, height: 200)
+        let viewport = ChartViewport(visibleCount: 4, rightEdge: 4)
+        let range = (min: 95.0, max: 115.0)
+
+        #expect(ChartCrosshair.hitTest(location: CGPoint(x: Double.nan, y: 50), size: size, candles: Self.sampleCandles, viewport: viewport, priceRange: range) == nil)
+        #expect(ChartCrosshair.hitTest(location: CGPoint(x: Double.infinity, y: 50), size: size, candles: Self.sampleCandles, viewport: viewport, priceRange: range) == nil)
+        #expect(ChartCrosshair.hitTest(location: CGPoint(x: 50, y: 50), size: CGSize(width: Double.infinity, height: 200), candles: Self.sampleCandles, viewport: viewport, priceRange: range) == nil)
+        #expect(ChartCrosshair.hitTest(location: CGPoint(x: 50, y: 50), size: size, candles: Self.sampleCandles, viewport: viewport, priceRange: (-Double.infinity, Double.infinity)) == nil)
+        #expect(ChartCrosshair.hitTest(location: CGPoint(x: 50, y: 50), size: size, candles: Self.sampleCandles, viewport: viewport, priceRange: (Double.nan, 115.0)) == nil)
+
+        let badChange = ChartCrosshair.formatChange(open: .nan, close: 100, span: 10)
+        #expect(badChange.delta == "—")
+        #expect(badChange.percent == "—")
+        let infChange = ChartCrosshair.formatChange(open: 100, close: .infinity, span: 10)
+        #expect(infChange.delta == "—")
+        #expect(infChange.percent == "—")
+    }
 }
