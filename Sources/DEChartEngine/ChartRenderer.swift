@@ -624,11 +624,19 @@ final class ChartRenderCore: @unchecked Sendable {
         }
         let compiler = try device.makeCompiler(descriptor: compilerDescriptor)
         let taskOptions: MTL4CompilerTaskOptions?
-        if let lookupArchive {
+        // Xcode runs Debug builds with Metal GPU frame capture (GPUToolsCapture) injected, which
+        // wraps the MTL4 compiler in CaptureMTL4Compiler. Under that wrapper the driver converts
+        // lookupArchives into an array containing nil and raises NSInvalidArgumentException
+        // ("-[__NSArrayM insertObject:atIndex:]: object cannot be nil"), which AppKit turns into a
+        // launch crash. Skip the archive lookup while capture is active and compile the pipelines
+        // normally; builds run outside Xcode keep the archive fast path.
+        let captureActive = String(describing: type(of: compiler)).hasPrefix("Capture")
+        if let lookupArchive, !captureActive {
             let opts = MTL4CompilerTaskOptions()
             opts.lookupArchives = [lookupArchive]
             taskOptions = opts
         } else {
+            if lookupArchive != nil { archiveHit = false }
             taskOptions = nil
         }
 
