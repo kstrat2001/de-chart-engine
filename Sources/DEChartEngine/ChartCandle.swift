@@ -44,6 +44,35 @@ public struct ChartSeries: OptionSet, Sendable, Hashable, Codable {
 
 /// Colors and sizes for the candle pass. Colors are sRGB RGBA (straight alpha), matching the .bgra8Unorm drawable.
 /// Line and glow appearance live in `ChartEffects` so they can be edited and saved as presets.
+/// Appearance for the TradingView-style bottom volume histogram.
+public struct VolumeStyle: Sendable, Equatable {
+    public static let defaultHeightFraction: Float = 0.18
+    public static let defaultOpacity: Float = 0.35
+
+    /// Draws the bottom volume histogram when `true` and the "volume" effect is enabled.
+    public var enabled: Bool = true
+    /// Fraction of the chart height occupied by the tallest visible volume bar (clamped to 0.05...0.5).
+    public var heightFraction: Float = VolumeStyle.defaultHeightFraction
+    /// Opacity multiplier applied to the volume bars (clamped to 0...1).
+    public var opacity: Float = VolumeStyle.defaultOpacity
+    /// Optional custom color for bullish volume bars. `nil` inherits `ChartStyle.up`.
+    public var upColor: SIMD4<Float>? = nil
+    /// Optional custom color for bearish volume bars. `nil` inherits `ChartStyle.down`.
+    public var downColor: SIMD4<Float>? = nil
+
+    public init(enabled: Bool = true,
+                heightFraction: Float = VolumeStyle.defaultHeightFraction,
+                opacity: Float = VolumeStyle.defaultOpacity,
+                upColor: SIMD4<Float>? = nil,
+                downColor: SIMD4<Float>? = nil) {
+        self.enabled = enabled
+        self.heightFraction = heightFraction
+        self.opacity = opacity
+        self.upColor = upColor
+        self.downColor = downColor
+    }
+}
+
 public struct ChartStyle: Sendable, Equatable {
     public var background: SIMD4<Double> = [0.05, 0.06, 0.08, 1]
     public var up: SIMD4<Float> = [0.15, 0.80, 0.55, 1]
@@ -56,6 +85,10 @@ public struct ChartStyle: Sendable, Equatable {
     public var showsPriceLabels = true
     /// Shows the time labels along the bottom edge of `ChartView` when the grid is on.
     public var showsTimeLabels = true
+    /// Shows the interactive crosshair and OHLCV readout in `ChartView` when the "crosshair" effect is enabled.
+    public var showsCrosshair = true
+    /// Bottom volume histogram appearance.
+    public var volume = VolumeStyle()
 
     public init() {}
 }

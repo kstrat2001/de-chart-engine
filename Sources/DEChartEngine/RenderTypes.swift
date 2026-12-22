@@ -19,6 +19,12 @@ struct ChartUniforms {
     var livePhase: Float
     var upColor: SIMD4<Float>
     var downColor: SIMD4<Float>
+    var volumeUpColor: SIMD4<Float>
+    var volumeDownColor: SIMD4<Float>
+    var volumeMax: Float
+    var volumeHeightFraction: Float
+    var volumeOpacity: Float
+    var _pad0: Float = 0
 }
 
 struct LineUniforms {

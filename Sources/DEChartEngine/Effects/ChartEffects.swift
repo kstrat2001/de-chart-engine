@@ -65,7 +65,32 @@ public enum EffectLibrary {
             .float("axisSmoothing", "Axis smoothing", default: 0.35, range: 0...1.5, help: "Seconds the price axis takes to settle when a new high or low appears. 0 jumps straight to it."),
         ])
 
-    public static let builtIn: [EffectManifest] = [line, glow, grid, live]
+    /// TradingView-style bottom volume histogram auto-scaled to the visible range.
+    public static let volume = EffectManifest(
+        id: "volume",
+        name: "Volume",
+        summary: "Bottom volume bars scaled to the visible range.",
+        strengthKey: "opacity",
+        parameters: [
+            .float("height", "Height", default: VolumeStyle.defaultHeightFraction, range: 0.05...0.45,
+                   help: "Fraction of the chart height used by the tallest visible volume bar."),
+            .float("opacity", "Opacity", default: VolumeStyle.defaultOpacity, range: 0...1,
+                   help: "Transparency of the volume bars."),
+        ])
+
+    /// Interactive pointer crosshair with price/time axis pills and top-left OHLCV readout.
+    public static let crosshair = EffectManifest(
+        id: "crosshair",
+        name: "Crosshair",
+        summary: "Interactive crosshair lines and OHLCV readout.",
+        parameters: [
+            .toggle("readout", "OHLCV bar", default: true,
+                    help: "Show the top-left OHLCV and volume readout."),
+            .float("opacity", "Line opacity", default: 0.45, range: 0.1...1,
+                   help: "Opacity of the dashed crosshair lines."),
+        ])
+
+    public static let builtIn: [EffectManifest] = [line, glow, grid, live, volume, crosshair]
 
     public static func manifest(_ id: String) -> EffectManifest? {
         builtIn.first { $0.id == id }

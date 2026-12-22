@@ -25,6 +25,12 @@ struct ChartUniforms {
     float livePhase;      // pulse phase, radians
     float4 upColor;
     float4 downColor;
+    float4 volumeUpColor;
+    float4 volumeDownColor;
+    float volumeMax;
+    float volumeHeightFraction;
+    float volumeOpacity;
+    float _pad0;
 };
 
 
@@ -112,6 +118,33 @@ vertex CandleVertexOut candle_vertex(uint vid [[vertex_id]],
 fragment float4 candle_fragment(CandleVertexOut in [[stage_in]])
 {
     return in.color;
+}
+
+// MARK: Volume bars (6 vertices per instance: one quad from bottom edge up to scaled height)
+
+vertex CandleVertexOut volume_vertex(uint vid [[vertex_id]],
+                                     uint iid [[instance_id]],
+                                     constant ChartUniforms &u [[buffer(0)]],
+                                     const device float4 *candles [[buffer(1)]],
+                                     const device float *volumes [[buffer(5)]])
+{
+    float vol = max(0.0, volumes[iid]);
+    float4 c = candles[iid];
+    float2 q = quadCorner(vid);
+
+    float pxPerCandle = u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
+    float cx = (float(int(iid) - u.xOrigin) + 0.5 - u.xLo) * pxPerCandle;
+    float halfW = max(0.5, pxPerCandle * u.bodyFraction * 0.5);
+
+    float maxPx = u.viewportSize.y * u.volumeHeightFraction;
+    float y1 = (u.volumeMax > 0.0 && vol > 0.0) ? max(1.0, (vol / u.volumeMax) * maxPx) : 0.0;
+
+    CandleVertexOut out;
+    out.position = toClip(float2(cx - halfW + q.x * 2.0 * halfW, mix(0.0, y1, q.y)), u.viewportSize);
+    float4 baseColor = (c.w >= c.x) ? u.volumeUpColor : u.volumeDownColor;
+    float a = baseColor.a * u.volumeOpacity;
+    out.color = float4(baseColor.rgb * a, a);
+    return out;
 }
 
 // MARK: Grid (one quad per line, rectangles aligned to whole pixels)

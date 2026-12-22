@@ -61,7 +61,8 @@ private struct ChartPane: View {
 
     var body: some View {
         ChartView(candles: model.chartCandles, viewport: $look.viewport,
-                  series: look.series, effects: look.effects, style: look.style)
+                  series: look.series, effects: look.effects, style: look.style,
+                  title: "\(model.symbol.displayName) · \(model.interval.rawValue)")
             .overlay(alignment: .bottomLeading) { caption }
             .overlay(alignment: .topTrailing) { if look.showsPerfHUD { ChartPerfHUD().padding(.top, 8).padding(.trailing, 64) } }
     }
