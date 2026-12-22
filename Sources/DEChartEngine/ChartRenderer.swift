@@ -53,6 +53,11 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public var style = ChartStyle() { didSet { core.update { $0.style = style } } }
     /// Receives the last price's position for a SwiftUI label (see ChartLiveState).
     public var liveState: ChartLiveState? { didSet { core.update { $0.liveState = liveState } } }
+    /// Called once on the main actor immediately after the first real chart frame commits/presents on the GPU.
+    /// Useful for deferring secondary UI chrome and non-critical network work until frame 1 hits the glass.
+    public var onFirstFramePresented: (@MainActor @Sendable () -> Void)? {
+        didSet { core.update { $0.onFirstFramePresented = onFirstFramePresented } }
+    }
     /// Set when setup failed (for example on a GPU without Metal 4).
     public var setupError: String? { core.setupError }
     /// Startup timing and source diagnostics for shader library and pipeline compilation.
@@ -170,6 +175,8 @@ struct RenderInputs: Sendable {
     var style = ChartStyle()
     var dataVersion = 0
     var liveState: ChartLiveState?
+    var onFirstFramePresented: (@MainActor @Sendable () -> Void)?
+    var didReportFirstFrame = false
     var scale: Float = 2
     var targetFPS = 120
 }
@@ -954,8 +961,10 @@ final class ChartRenderCore: @unchecked Sendable {
             lastCameraTime = nil
         }
         let targetRange = range
+        let manualRange = state.viewport.manualPriceRange.map { (min: $0.lowerBound, max: $0.upperBound) }
         let shownRange = priceCamera.update(
             target: targetRange,
+            manualRange: manualRange,
             key: .init(visibleCount: state.viewport.visibleCount, rightEdge: state.viewport.rightEdge, series: series,
                        candles: candles.count, line: line.count),
             dt: cameraDt, smoothing: effects.isEnabled("live") ? Double(effects.float("live", "axisSmoothing")) : 0, animate: animate)
@@ -1279,6 +1288,25 @@ final class ChartRenderCore: @unchecked Sendable {
         frameNumber += 1
         queue.signalEvent(frameEvent, value: frameNumber)
         #endif
+        if frame != nil {
+            notifyFirstFrameIfNeeded()
+        }
         return true
+    }
+
+    private func notifyFirstFrameIfNeeded() {
+        let callback: (@MainActor @Sendable () -> Void)? = inputs.withLock { state in
+            guard !state.didReportFirstFrame else { return nil }
+            state.didReportFirstFrame = true
+            let cb = state.onFirstFramePresented
+            state.onFirstFramePresented = nil
+            return cb
+        }
+        guard let callback else { return }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                callback()
+            }
+        }
     }
 }

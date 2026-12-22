@@ -143,6 +143,10 @@ struct CrosshairOverlay: View {
     }
 
     private var priceRange: (min: Double, max: Double)? {
+        if let manual = viewport.manualPriceRange,
+           ChartViewport.isValidPriceRange(min: manual.lowerBound, max: manual.upperBound) {
+            return (manual.lowerBound, manual.upperBound)
+        }
         if let lo = liveState.snapshot.axisMin, let hi = liveState.snapshot.axisMax, hi > lo {
             return (lo, hi)
         }

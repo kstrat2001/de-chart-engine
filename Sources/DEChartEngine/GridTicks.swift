@@ -169,7 +169,14 @@ public struct GridAxes: Sendable, Equatable {
                             viewport: ChartViewport, size: CGSize, timeZone: TimeZone = .current) -> GridAxes? {
         let count = Swift.max(candles.count, lineValues?.count ?? 0)
         let (lo, hi) = viewport.visibleRange(candleCount: count)
-        guard let range = ChartViewport.displayRange(candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi) else { return nil }
+        let range: (min: Double, max: Double)?
+        if let manual = viewport.manualPriceRange,
+           ChartViewport.isValidPriceRange(min: manual.lowerBound, max: manual.upperBound) {
+            range = (manual.lowerBound, manual.upperBound)
+        } else {
+            range = ChartViewport.displayRange(candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi)
+        }
+        guard let range else { return nil }
         return make(range: range, candles: candles, lo: lo, hi: hi, size: size, timeZone: timeZone)
     }
 
