@@ -363,3 +363,44 @@ struct ShaderAndPerfTests {
         #expect(!a.isEffectivelyEqual(to: b))
     }
 }
+
+extension ShaderAndPerfTests {
+    /// Regression for the macOS launch crash under Xcode's Metal GPU frame capture: loading a cached
+    /// pipeline archive and passing it as lookupArchives raised NSInvalidArgumentException inside
+    /// the capture-wrapped MTL4 compiler. The child process runs the warm-archive path with capture on.
+    @Test func warmPipelineArchiveDoesNotCrashUnderMetalCapture() throws {
+        let env = ProcessInfo.processInfo.environment
+        let childFlag = "DECHART_CAPTURE_CHILD"
+        if env[childFlag] == "1" {
+            let tempDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("dechart-capture-child-\(UUID().uuidString)", isDirectory: true)
+            defer { try? FileManager.default.removeItem(at: tempDir) }
+            let cold = ChartRenderer(useInMemoryShaderCache: false, pipelineCacheDirectory: tempDir)
+            #expect(cold.isReady)
+            let warm = ChartRenderer(useInMemoryShaderCache: false, pipelineCacheDirectory: tempDir)
+            #expect(warm.isReady)
+            warm.candles = Self.makeCandles(count: 30)
+            #expect(warm.snapshot(width: 200, height: 120) != nil)
+            return
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+        var args = Array(CommandLine.arguments.dropFirst())
+        if let i = args.firstIndex(of: "--filter"), i + 1 < args.count {
+            args[i + 1] = "warmPipelineArchiveDoesNotCrashUnderMetalCapture"
+        } else {
+            args += ["--filter", "warmPipelineArchiveDoesNotCrashUnderMetalCapture"]
+        }
+        process.arguments = args
+        var childEnv = env
+        childEnv[childFlag] = "1"
+        childEnv["METAL_CAPTURE_ENABLED"] = "1"
+        process.environment = childEnv
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        #expect(process.terminationReason == .exit)
+        #expect(process.terminationStatus == 0)
+    }
+}
