@@ -12,13 +12,58 @@ public struct ChartViewport: Sendable, Equatable {
     public var visibleCount: Double
     /// Index at the right edge. `nil` means follow the newest sample.
     public var rightEdge: Double?
+    /// Manual vertical price range (`lowerBound < upperBound`), or `nil` for auto-fit to visible data.
+    public var manualPriceRange: ClosedRange<Double>?
 
-    public init(visibleCount: Double = 120, rightEdge: Double? = nil) {
+    public init(visibleCount: Double = 120, rightEdge: Double? = nil, manualPriceRange: ClosedRange<Double>? = nil) {
         self.visibleCount = min(max(visibleCount, Self.minVisible), Self.maxVisible)
         self.rightEdge = rightEdge
+        if let r = manualPriceRange, Self.isValidPriceRange(min: r.lowerBound, max: r.upperBound) {
+            self.manualPriceRange = r
+        } else {
+            self.manualPriceRange = nil
+        }
     }
 
     public var isFollowingLatest: Bool { rightEdge == nil }
+    /// `true` when the vertical price axis auto-fits to the visible candles/line.
+    public var isAutoPriceScale: Bool { manualPriceRange == nil }
+
+    /// Returns true if `(min, max)` is finite and has a positive non-degenerate span.
+    public static func isValidPriceRange(min: Double, max: Double) -> Bool {
+        guard min.isFinite, max.isFinite, max > min else { return false }
+        let span = max - min
+        let minSpan = Swift.max(Swift.max(abs(min), abs(max)) * 1e-12, 1e-15)
+        return span.isFinite && span >= minSpan
+    }
+
+    /// Locks the vertical price axis to an explicit finite range (`min < max`). Invalid bounds are ignored.
+    public mutating func setManualPriceRange(min: Double, max: Double) {
+        guard Self.isValidPriceRange(min: min, max: max) else { return }
+        manualPriceRange = min...max
+    }
+
+    /// Scales the vertical price axis around `anchorRange`'s midpoint by `factor`.
+    /// Values > 1 widen the price span (zoom out vertically); values < 1 tighten it (zoom in vertically).
+    public mutating func scalePriceAxis(by factor: Double, around anchorRange: (min: Double, max: Double)) {
+        guard factor.isFinite, factor > 0, Self.isValidPriceRange(min: anchorRange.min, max: anchorRange.max) else { return }
+        let mid = (anchorRange.min + anchorRange.max) * 0.5
+        guard mid.isFinite else { return }
+        let rawHalf = (anchorRange.max - anchorRange.min) * 0.5 * factor
+        guard rawHalf.isFinite, rawHalf > 0 else { return }
+        let minHalf = Swift.max(abs(mid) * 1e-7, 1e-9)
+        let maxHalf = Swift.max(abs(mid) * 1e4, 1e12)
+        let half = Swift.min(Swift.max(rawHalf, minHalf), maxHalf)
+        let lo = mid - half
+        let hi = mid + half
+        guard Self.isValidPriceRange(min: lo, max: hi) else { return }
+        manualPriceRange = lo...hi
+    }
+
+    /// Resets the vertical price axis back to automatic fitting.
+    public mutating func resetPriceScale() {
+        manualPriceRange = nil
+    }
 
     /// The visible index range `lo..<hi` for a series of `candleCount` samples.
     public func visibleRange(candleCount: Int) -> (lo: Double, hi: Double) {

@@ -14,10 +14,13 @@ public struct ChartView: View {
     private let style: ChartStyle
     private let title: String?
     private let onCrosshairChange: ((ChartCrosshairPoint?) -> Void)?
+    private let onFirstFramePresented: (@MainActor @Sendable () -> Void)?
+    private let onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)?
     @State private var internalViewport = ChartViewport()
     // Each gesture keeps its own anchor, so ending one while the other is still active doesn't re-anchor it.
     @State private var dragStart: ChartViewport?
     @State private var magnifyStart: ChartViewport?
+    @State private var priceScaleAnchor: (min: Double, max: Double)?
     @State private var liveState = ChartLiveState()
     @State private var crosshairState = CrosshairState()
     private let externalViewport: Binding<ChartViewport>?
@@ -32,7 +35,9 @@ public struct ChartView: View {
     ///   - onCrosshairChange: called when the hovered candle or pointer price changes.
     public init(candles: [ChartCandle], lineValues: [Double]? = nil, series: ChartSeries = .candles,
                 effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
-                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
+                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
+                onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
+                onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
         self.candles = candles
         self.candleBuffer = nil
         self.candleVersion = 0
@@ -42,13 +47,17 @@ public struct ChartView: View {
         self.style = style
         self.title = title
         self.onCrosshairChange = onCrosshairChange
+        self.onFirstFramePresented = onFirstFramePresented
+        self.onRendererReady = onRendererReady
         self.externalViewport = nil
     }
 
     /// Creates a chart whose pan/zoom state is stored in `viewport`, so the caller can read or change it.
     public init(candles: [ChartCandle], viewport: Binding<ChartViewport>, lineValues: [Double]? = nil,
                 series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
-                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
+                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
+                onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
+                onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
         self.candles = candles
         self.candleBuffer = nil
         self.candleVersion = 0
@@ -58,6 +67,8 @@ public struct ChartView: View {
         self.style = style
         self.title = title
         self.onCrosshairChange = onCrosshairChange
+        self.onFirstFramePresented = onFirstFramePresented
+        self.onRendererReady = onRendererReady
         self.externalViewport = viewport
     }
 
@@ -65,7 +76,9 @@ public struct ChartView: View {
     /// SwiftUI updates only when the buffer changes, without copying the candle array.
     public init(candleBuffer: ChartCandleBuffer, version: UInt64, lineValues: [Double]? = nil,
                 series: ChartSeries = .candles, effects: ChartEffects = .standard, style: ChartStyle = ChartStyle(),
-                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
+                title: String? = nil, onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
+                onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
+                onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
         self.candles = []
         self.candleBuffer = candleBuffer
         self.candleVersion = version
@@ -75,6 +88,8 @@ public struct ChartView: View {
         self.style = style
         self.title = title
         self.onCrosshairChange = onCrosshairChange
+        self.onFirstFramePresented = onFirstFramePresented
+        self.onRendererReady = onRendererReady
         self.externalViewport = nil
     }
 
@@ -82,7 +97,9 @@ public struct ChartView: View {
     public init(candleBuffer: ChartCandleBuffer, version: UInt64, viewport: Binding<ChartViewport>,
                 lineValues: [Double]? = nil, series: ChartSeries = .candles, effects: ChartEffects = .standard,
                 style: ChartStyle = ChartStyle(), title: String? = nil,
-                onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil) {
+                onCrosshairChange: ((ChartCrosshairPoint?) -> Void)? = nil,
+                onFirstFramePresented: (@MainActor @Sendable () -> Void)? = nil,
+                onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)? = nil) {
         self.candles = []
         self.candleBuffer = candleBuffer
         self.candleVersion = version
@@ -92,6 +109,8 @@ public struct ChartView: View {
         self.style = style
         self.title = title
         self.onCrosshairChange = onCrosshairChange
+        self.onFirstFramePresented = onFirstFramePresented
+        self.onRendererReady = onRendererReady
         self.externalViewport = viewport
     }
 
@@ -165,6 +184,31 @@ public struct ChartView: View {
                         )
                     }
                 }
+                .overlay(alignment: .trailing) {
+                    if style.showsPriceLabels {
+                        Color.clear
+                            .frame(width: 64)
+                            .contentShape(Rectangle())
+                            .highPriorityGesture(
+                                DragGesture(minimumDistance: 2)
+                                    .onChanged { value in
+                                        let anchor = priceScaleAnchor ?? currentPriceRange()
+                                        guard let anchor else { return }
+                                        priceScaleAnchor = anchor
+                                        var vp = viewport
+                                        let factor = exp(Double(value.translation.height) * 0.006)
+                                        vp.scalePriceAxis(by: factor, around: anchor)
+                                        viewport = vp
+                                    }
+                                    .onEnded { _ in priceScaleAnchor = nil }
+                            )
+                            .onTapGesture(count: 2) {
+                                var vp = viewport
+                                vp.resetPriceScale()
+                                viewport = vp
+                            }
+                    }
+                }
                 .onContinuousHover { phase in
                     switch phase {
                     case .active(let location):
@@ -192,7 +236,24 @@ public struct ChartView: View {
 
     private var content: ChartContent {
         ChartContent(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
-                     lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState)
+                     lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState,
+                     onFirstFramePresented: onFirstFramePresented, onRendererReady: onRendererReady)
+    }
+
+    private func currentPriceRange() -> (min: Double, max: Double)? {
+        if let manual = viewport.manualPriceRange,
+           ChartViewport.isValidPriceRange(min: manual.lowerBound, max: manual.upperBound) {
+            return (manual.lowerBound, manual.upperBound)
+        }
+        if let lo = liveState.snapshot.axisMin, let hi = liveState.snapshot.axisMax,
+           ChartViewport.isValidPriceRange(min: lo, max: hi) {
+            return (lo, hi)
+        }
+        let (lo, hi) = viewport.visibleRange(candleCount: sampleCount)
+        if let candleBuffer {
+            return candleBuffer.withCandles { ChartViewport.displayRange(candles: $0, lineValues: lineValues, series: series, lo: lo, hi: hi) }
+        }
+        return ChartViewport.displayRange(candles: candles, lineValues: lineValues, series: series, lo: lo, hi: hi)
     }
 
     private var viewportBinding: Binding<ChartViewport> {
@@ -429,6 +490,8 @@ struct ChartContent {
     var effects: ChartEffects
     var style: ChartStyle
     var liveState: ChartLiveState?
+    var onFirstFramePresented: (@MainActor @Sendable () -> Void)?
+    var onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)?
 
     @MainActor func apply(to renderer: ChartRenderer, viewport: ChartViewport) {
         let recorder = ChartPerfMonitor.recorder
@@ -525,8 +588,11 @@ struct MetalChartRepresentable: NSViewRepresentable {
     func makeCoordinator() -> ChartRenderer { ChartRenderer() }
 
     func makeNSView(context: Context) -> ChartLayerView {
-        let view = ChartLayerView(renderer: context.coordinator)
-        apply(to: view, renderer: context.coordinator)
+        let renderer = context.coordinator
+        renderer.onFirstFramePresented = content.onFirstFramePresented
+        if let diag = renderer.shaderDiagnostics { content.onRendererReady?(diag) }
+        let view = ChartLayerView(renderer: renderer)
+        apply(to: view, renderer: renderer)
         return view
     }
 
@@ -604,7 +670,10 @@ struct MetalChartRepresentable: UIViewRepresentable {
     func makeCoordinator() -> ChartRenderer { ChartRenderer() }
 
     func makeUIView(context: Context) -> ChartLayerView {
-        let view = ChartLayerView(renderer: context.coordinator)
+        let renderer = context.coordinator
+        renderer.onFirstFramePresented = content.onFirstFramePresented
+        if let diag = renderer.shaderDiagnostics { content.onRendererReady?(diag) }
+        let view = ChartLayerView(renderer: renderer)
         updateUIView(view, context: context)
         return view
     }

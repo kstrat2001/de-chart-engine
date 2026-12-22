@@ -227,12 +227,31 @@ struct PriceCamera {
     private(set) var max: Double?
     private var key: Key?
     private(set) var isMoving = false
+    private(set) var isManual = false
 
-    /// Returns the range to draw this frame.
-    mutating func update(target: (min: Double, max: Double), key newKey: Key, dt: Double, smoothing: Double,
-                         animate: Bool) -> (min: Double, max: Double) {
+    /// Returns the range to draw this frame. When `manualRange` is valid, switches to manual scale
+    /// and holds that exact range until `manualRange` is cleared back to `nil` (auto-fit).
+    mutating func update(target: (min: Double, max: Double), manualRange: (min: Double, max: Double)? = nil,
+                         key newKey: Key, dt: Double, smoothing: Double, animate: Bool) -> (min: Double, max: Double) {
         defer { key = newKey }
-        guard animate, smoothing > 1e-4, let oldMin = min, let oldMax = max, let old = key,
+        if let manual = manualRange, ChartViewport.isValidPriceRange(min: manual.min, max: manual.max) {
+            min = manual.min
+            max = manual.max
+            isMoving = false
+            isManual = true
+            return manual
+        }
+        let wasManual = isManual
+        isManual = false
+        guard ChartViewport.isValidPriceRange(min: target.min, max: target.max) else {
+            if let oldMin = min, let oldMax = max, ChartViewport.isValidPriceRange(min: oldMin, max: oldMax) {
+                isMoving = false
+                return (oldMin, oldMax)
+            }
+            isMoving = false
+            return (0, 1)
+        }
+        guard !wasManual, animate, smoothing > 1e-4, let oldMin = min, let oldMax = max, let old = key,
               old.visibleCount == newKey.visibleCount, old.rightEdge == newKey.rightEdge, old.series == newKey.series,
               abs(old.candles - newKey.candles) <= 1, abs(old.line - newKey.line) <= 1,
               // A different market or a reload: the ranges don't overlap at all.
@@ -251,5 +270,5 @@ struct PriceCamera {
         return (nextMin, nextMax)
     }
 
-    mutating func reset() { min = nil; max = nil; key = nil; isMoving = false }
+    mutating func reset() { min = nil; max = nil; key = nil; isMoving = false; isManual = false }
 }
