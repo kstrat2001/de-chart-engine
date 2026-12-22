@@ -82,12 +82,56 @@ public final class ChartLiveState: @unchecked Sendable {
         /// The price range the renderer drew this frame (eased), for the axis labels. Nil until the first frame.
         public var axisMin: Double?
         public var axisMax: Double?
+
+        /// Returns true when two snapshots are visually indistinguishable so sub-pixel floating-point jitter
+        /// never triggers unnecessary main-thread SwiftUI overlay redraws.
+        public func isEffectivelyEqual(to other: Snapshot) -> Bool {
+            guard isVisible == other.isVisible,
+                  isUp == other.isUp,
+                  fractionDigits == other.fractionDigits else { return false }
+
+            // Sub-0.01 pt on a 1000 pt chart is invisible; suppress tiny floating-point noise.
+            if yFraction.isFinite != other.yFraction.isFinite { return false }
+            if yFraction.isFinite && abs(yFraction - other.yFraction) >= 1e-5 { return false }
+
+            if price.isFinite != other.price.isFinite { return false }
+            if price.isFinite {
+                let priceTol = pow(10.0, -Double(min(max(fractionDigits, 0), 8) + 2))
+                if abs(price - other.price) >= priceTol { return false }
+            }
+
+            switch (axisMin, other.axisMin, axisMax, other.axisMax) {
+            case (nil, nil, nil, nil):
+                return true
+            case let (aMin?, bMin?, aMax?, bMax?):
+                let aFinite = aMin.isFinite && aMax.isFinite
+                let bFinite = bMin.isFinite && bMax.isFinite
+                guard aFinite == bFinite else { return false }
+                guard aFinite else { return true }
+                let span = max(abs(aMax - aMin), abs(bMax - bMin), 1e-12)
+                let axisTol = span * 1e-9
+                return abs(aMin - bMin) <= axisTol && abs(aMax - bMax) <= axisTol
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Telemetry counters for verifying idle vs. live main-thread overlay dispatch frequency.
+    public struct Metrics: Sendable, Equatable {
+        /// Total number of render-thread calls to `set(_:)`.
+        public var setCalls: Int = 0
+        /// Number of main-thread observer notifications scheduled.
+        public var notificationsSent: Int = 0
+        /// Number of `set(_:)` calls suppressed because the snapshot was unchanged or already queued.
+        public var suppressedCalls: Int = 0
     }
 
     private let lock = NSLock()
     private var snapshotValue = Snapshot()
     private var cachedText = ""
     private var cachedKey: (Double, Int)?
+    private var metricsValue = Metrics()
 
     public init() {}
 
@@ -96,17 +140,38 @@ public final class ChartLiveState: @unchecked Sendable {
         return snapshotValue
     }
 
-    // Observers (SwiftUI overlays) are told on the main queue only when the snapshot changes, so an idle
-    // chart causes no per-frame main-thread work. At most one notification is queued at a time.
+    /// Snapshot of current dispatch/suppression metrics.
+    public var metrics: Metrics {
+        lock.lock(); defer { lock.unlock() }
+        return metricsValue
+    }
+
+    /// Resets telemetry counters to zero.
+    public func resetMetrics() {
+        lock.lock()
+        metricsValue = Metrics()
+        lock.unlock()
+    }
+
+    // Observers (SwiftUI overlays) are told on the main queue only when the snapshot meaningfully changes,
+    // so an idle chart causes zero per-frame main-thread work. At most one notification is queued at a time.
     private var observers: [UUID: @MainActor @Sendable () -> Void] = [:]
     private var notificationPending = false
 
     func set(_ value: Snapshot) {
         lock.lock()
-        let changed = snapshotValue != value
-        snapshotValue = value
+        metricsValue.setCalls &+= 1
+        let changed = !snapshotValue.isEffectivelyEqual(to: value)
+        if changed {
+            snapshotValue = value
+        }
         let notify = changed && !notificationPending && !observers.isEmpty
-        if notify { notificationPending = true }
+        if notify {
+            notificationPending = true
+            metricsValue.notificationsSent &+= 1
+        } else {
+            metricsValue.suppressedCalls &+= 1
+        }
         lock.unlock()
         guard notify else { return }
         DispatchQueue.main.async { [self] in

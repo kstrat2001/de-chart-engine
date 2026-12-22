@@ -18,13 +18,23 @@ final class ChartModel {
     var interval: Interval = .m1 {
         didSet { if interval != oldValue { restart() } }
     }
-    private(set) var candles: [Candle] = []
-    private(set) var chartCandles: [ChartCandle] = []
+    /// Reference-backed candle buffer updated incrementally (only the changed tail) so live ticks
+    /// never trigger a 5,000-candle copy-on-write clone.
+    @ObservationIgnored let candleBuffer = ChartCandleBuffer(maxCandles: ChartModel.maxCandles)
+    /// Monotonically increasing revision published at most every 16 ms so ChartView updates without array copies.
+    private(set) var candleVersion: UInt64 = 0
+    private(set) var candleCount: Int = 0
+    private(set) var lastPrice: Double? = nil
     private(set) var status = "Idle"
 
+    /// Snapshot of raw candles (only materialized on demand, e.g. for snapshots/tests; live ticks never copy it).
+    var candles: [Candle] { working }
+    /// Snapshot of engine candles (only materialized on demand).
+    var chartCandles: [ChartCandle] { candleBuffer.snapshot() }
+
     @ObservationIgnored private let makeSource: (DataSourceKind) -> any MarketDataSource
-    /// Working copy that absorbs bursts (the history snapshot arrives as hundreds of yields);
-    /// `candles` is published from it at most every 16 ms so SwiftUI doesn't re-render per candle.
+    /// Single-owner working array that absorbs bursts; never assigned out by value during live updates,
+    /// keeping retain count == 1 so mutations happen strictly in place with zero copy-on-write copies.
     @ObservationIgnored private var working: [Candle] = []
     @ObservationIgnored private var publishScheduled = false
     @ObservationIgnored private var lastPublish = ContinuousClock.now
@@ -45,7 +55,7 @@ final class ChartModel {
         self.source = makeSource(sourceKind)
     }
 
-    var lastPrice: Double? { candles.last?.close }
+
 
     func start() {
         guard !started else { return }
@@ -59,9 +69,10 @@ final class ChartModel {
         streamTask?.cancel()
         generation += 1
         let generation = generation
-        candles = []
-        chartCandles = []
-        working = []
+        working.removeAll(keepingCapacity: true)
+        candleVersion = candleBuffer.removeAll()
+        candleCount = 0
+        lastPrice = nil
         dirtyFrom = 0
         publishScheduled = false
         let source = source
@@ -129,17 +140,20 @@ final class ChartModel {
         }
     }
 
-    /// Publishes `working` at most once per frame; only the changed tail is converted for the chart.
+    /// Publishes only the changed tail of `working` into `candleBuffer` at most once per frame.
+    /// Because `working` is never shared out by value, subsequent merges mutate in place without copying up to 5,000 candles.
     private func publish() {
+        guard publishScheduled else { return }
         publishScheduled = false
         lastPublish = .now
-        let from = min(dirtyFrom, chartCandles.count, working.count)
+        let from = min(dirtyFrom, candleBuffer.count, working.count)
         dirtyFrom = working.count
-        candles = working
-        chartCandles.removeSubrange(from...)
-        chartCandles.append(contentsOf: working[from...].map {
+        let tail = working[from...].lazy.map {
             ChartCandle(time: $0.openTime, open: $0.open, high: $0.high, low: $0.low, close: $0.close, volume: $0.volume)
-        })
+        }
+        candleVersion = candleBuffer.applyTail(from: from, candles: tail)
+        candleCount = working.count
+        lastPrice = working.last?.close
     }
 
     private func merge(_ candle: Candle) {
