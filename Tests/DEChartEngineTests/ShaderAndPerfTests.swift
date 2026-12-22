@@ -129,7 +129,7 @@ struct ShaderAndPerfTests {
         var consumer: [ChartCandle] = []
 
         // Initial full sync.
-        let firstSync = try #require(buffer.sync(since: 0, into: &consumer))
+        let firstSync = try #require(buffer.sync(since: nil, into: &consumer))
         #expect(firstSync.dirtyFrom == 0)
         #expect(consumer.count == 5_000)
 
@@ -305,5 +305,61 @@ struct ShaderAndPerfTests {
         #expect(priceCallbacks > 0)
 
         print("BENCHMARK_IDLE_OVERLAYS idleFrames=\(idleFrames) idleWakeups=\(idleMetrics.notificationsSent) idleSuppressed=\(idleMetrics.suppressedCalls) liveFrames=20 liveWakeups=\(liveMetrics.notificationsSent) axisCallbacks=\(axisCallbacks) priceCallbacks=\(priceCallbacks)")
+    }
+
+    @Test func switchingToEmptyCandleBufferClearsRenderedState() throws {
+        let renderer = ChartRenderer()
+        let populated = ChartCandleBuffer(candles: Self.makeCandles(count: 60))
+        let empty = ChartCandleBuffer()
+
+        renderer.candleBuffer = populated
+        let filledImg = try #require(renderer.snapshot(width: 200, height: 120))
+        let filledData = try #require(filledImg.dataProvider?.data) as Data
+
+        renderer.candleBuffer = empty
+        let clearedImg = try #require(renderer.snapshot(width: 200, height: 120))
+        let clearedData = try #require(clearedImg.dataProvider?.data) as Data
+
+        let baselineEmpty = ChartRenderer()
+        let baselineImg = try #require(baselineEmpty.snapshot(width: 200, height: 120))
+        let baselineData = try #require(baselineImg.dataProvider?.data) as Data
+
+        #expect(filledData != clearedData)
+        #expect(clearedData == baselineData)
+    }
+
+    @Test func clearingCustomLineValuesRebuildsLineFromCandleCloses() throws {
+        let candles = Self.makeCandles(count: 60, startPrice: 100.0)
+        let flatCustomLine = Array(repeating: 100.0, count: 60)
+
+        let renderer = ChartRenderer()
+        renderer.series = .line
+        renderer.candles = candles
+        renderer.lineValues = flatCustomLine
+        let customImg = try #require(renderer.snapshot(width: 240, height: 140))
+        let customData = try #require(customImg.dataProvider?.data) as Data
+
+        // Clearing lineValues without changing candles must restore candle closes.
+        renderer.lineValues = nil
+        let restoredImg = try #require(renderer.snapshot(width: 240, height: 140))
+        let restoredData = try #require(restoredImg.dataProvider?.data) as Data
+
+        let reference = ChartRenderer()
+        reference.series = .line
+        reference.candles = candles
+        let refImg = try #require(reference.snapshot(width: 240, height: 140))
+        let refData = try #require(refImg.dataProvider?.data) as Data
+
+        #expect(customData != restoredData)
+        #expect(restoredData == refData)
+    }
+
+    @Test func liveStateNonFiniteAxisValuesDoNotSpamObservers() {
+        var a = ChartLiveState.Snapshot(isVisible: true, yFraction: 0.5, price: 100, isUp: true, fractionDigits: 2, axisMin: .nan, axisMax: .nan)
+        let b = ChartLiveState.Snapshot(isVisible: true, yFraction: 0.5, price: 100, isUp: true, fractionDigits: 2, axisMin: .nan, axisMax: .nan)
+        #expect(a.isEffectivelyEqual(to: b))
+        a.axisMin = 90
+        a.axisMax = 110
+        #expect(!a.isEffectivelyEqual(to: b))
     }
 }

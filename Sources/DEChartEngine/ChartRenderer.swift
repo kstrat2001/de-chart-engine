@@ -383,7 +383,8 @@ final class ChartRenderCore: @unchecked Sendable {
     // CPU copy of what's uploaded, the base the GPU values are relative to, and min/max indexes.
     private var dataVersion = -1
     private var syncedBufferID: ObjectIdentifier?
-    private var syncedBufferVersion: UInt64 = 0
+    private var syncedBufferVersion: UInt64?
+    private var usingCustomLine = false
     private var candles: [ChartCandle] = []
     private var line: [Double] = []
     private var base: Double = 0
@@ -744,7 +745,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let candleStart: Int
         if let buffer = state.candleBuffer {
             let bufferID = ObjectIdentifier(buffer)
-            let since = (syncedBufferID == bufferID) ? syncedBufferVersion : 0
+            let since: UInt64? = (syncedBufferID == bufferID) ? syncedBufferVersion : nil
             if let sync = buffer.sync(since: since, into: &candles) {
                 syncedBufferID = bufferID
                 syncedBufferVersion = sync.version
@@ -755,18 +756,21 @@ final class ChartRenderCore: @unchecked Sendable {
             }
         } else {
             syncedBufferID = nil
-            syncedBufferVersion = 0
+            syncedBufferVersion = nil
             candleStart = Self.firstDifference(candles, state.candles)
             candles = state.candles
         }
 
         let lineStart: Int
         if let customLine = state.lineValues {
+            usingCustomLine = true
             lineStart = Self.firstDifference(line, customLine)
             line = customLine
         } else {
             // Update only the changed tail of closes instead of allocating a fresh 5,000-Double array per tick.
-            let start = min(candleStart, line.count, candles.count)
+            // If switching back from custom lineValues to candle closes, rebuild from index 0.
+            let start = usingCustomLine ? 0 : min(candleStart, line.count, candles.count)
+            usingCustomLine = false
             if start < line.count {
                 line.removeSubrange(start...)
             }

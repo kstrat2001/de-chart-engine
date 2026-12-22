@@ -104,6 +104,10 @@ public final class ChartLiveState: @unchecked Sendable {
             case (nil, nil, nil, nil):
                 return true
             case let (aMin?, bMin?, aMax?, bMax?):
+                let aFinite = aMin.isFinite && aMax.isFinite
+                let bFinite = bMin.isFinite && bMax.isFinite
+                guard aFinite == bFinite else { return false }
+                guard aFinite else { return true }
                 let span = max(abs(aMax - aMin), abs(bMax - bMin), 1e-12)
                 let axisTol = span * 1e-9
                 return abs(aMin - bMin) <= axisTol && abs(aMax - bMax) <= axisTol

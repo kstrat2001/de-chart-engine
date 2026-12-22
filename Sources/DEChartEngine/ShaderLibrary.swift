@@ -95,6 +95,7 @@ enum ShaderLibrary {
 
     private static let libraryCache = OSAllocatedUnfairLock(initialState: [UInt64: CachedLibrary]())
     private static let sourceCache = OSAllocatedUnfairLock(initialState: CachedSource?.none)
+    private static let archiveFileLock = OSAllocatedUnfairLock()
 
     /// Clears the in-process shader library cache (useful for cold-start benchmarks and tests).
     static func clearInMemoryCache() {
@@ -244,41 +245,48 @@ enum ShaderLibrary {
 
     /// Returns true only when `archiveURL` exists, is non-empty, and matches its SHA-256 sidecar.
     static func verifyArchiveIntegrity(at archiveURL: URL) -> Bool {
-        let checksumURL = archiveChecksumURL(for: archiveURL)
-        guard let expected = try? String(contentsOf: checksumURL, encoding: .utf8)
-                .trimmingCharacters(in: .whitespacesAndNewlines),
-              expected.count == 64,
-              let actual = fingerprintForFile(url: archiveURL) else {
-            return false
+        archiveFileLock.withLock {
+            let checksumURL = archiveChecksumURL(for: archiveURL)
+            guard let expected = try? String(contentsOf: checksumURL, encoding: .utf8)
+                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                  expected.count == 64,
+                  let actual = fingerprintForFile(url: archiveURL) else {
+                return false
+            }
+            return actual == expected
         }
-        return actual == expected
     }
 
     /// Removes an archive and its checksum sidecar.
     static func removeArchive(at archiveURL: URL) {
-        try? FileManager.default.removeItem(at: archiveURL)
-        try? FileManager.default.removeItem(at: archiveChecksumURL(for: archiveURL))
+        archiveFileLock.withLock {
+            try? FileManager.default.removeItem(at: archiveURL)
+            try? FileManager.default.removeItem(at: archiveChecksumURL(for: archiveURL))
+        }
     }
 
     /// Atomically commits `tempURL` to `destination` and writes its SHA-256 sidecar.
     static func commitAtomicArchive(from tempURL: URL, to destination: URL) {
-        let fm = FileManager.default
-        do {
-            guard let digest = fingerprintForFile(url: tempURL) else {
+        archiveFileLock.withLock {
+            let fm = FileManager.default
+            do {
+                guard let digest = fingerprintForFile(url: tempURL) else {
+                    try? fm.removeItem(at: tempURL)
+                    return
+                }
+                try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: destination.path) {
+                    _ = try fm.replaceItemAt(destination, withItemAt: tempURL)
+                } else {
+                    try fm.moveItem(at: tempURL, to: destination)
+                }
+                let checksumURL = archiveChecksumURL(for: destination)
+                try Data(digest.utf8).write(to: checksumURL, options: .atomic)
+            } catch {
                 try? fm.removeItem(at: tempURL)
-                return
+                try? fm.removeItem(at: destination)
+                try? fm.removeItem(at: archiveChecksumURL(for: destination))
             }
-            try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if fm.fileExists(atPath: destination.path) {
-                _ = try fm.replaceItemAt(destination, withItemAt: tempURL)
-            } else {
-                try fm.moveItem(at: tempURL, to: destination)
-            }
-            let checksumURL = archiveChecksumURL(for: destination)
-            try Data(digest.utf8).write(to: checksumURL, options: .atomic)
-        } catch {
-            try? fm.removeItem(at: tempURL)
-            removeArchive(at: destination)
         }
     }
 }

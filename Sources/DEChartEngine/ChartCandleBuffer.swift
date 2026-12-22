@@ -154,7 +154,7 @@ public final class ChartCandleBuffer: @unchecked Sendable {
 
     /// Synchronizes only the changed tail since `lastVersion` into `target`.
     /// Returns `(newVersion, dirtyFrom)` if anything changed, or `nil` when `target` is already up to date.
-    func sync(since lastVersion: UInt64, into target: inout [ChartCandle]) -> (version: UInt64, dirtyFrom: Int)? {
+    func sync(since lastVersion: UInt64?, into target: inout [ChartCandle]) -> (version: UInt64, dirtyFrom: Int)? {
         enum Delta {
             case upToDate
             case incremental(version: UInt64, start: Int, tail: [ChartCandle])
@@ -162,8 +162,10 @@ public final class ChartCandleBuffer: @unchecked Sendable {
         }
         let targetCount = target.count
         let delta: Delta = state.withLock { s in
-            guard s.version != lastVersion else { return .upToDate }
-            if lastVersion != 0,
+            if let lastVersion, s.version == lastVersion { return .upToDate }
+            if let lastVersion,
+               lastVersion != 0,
+               lastVersion < s.version,
                let firstEdit = s.edits.first,
                lastVersion >= firstEdit.version - 1 {
                 var minDirty = s.storage.count

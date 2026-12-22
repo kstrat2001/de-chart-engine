@@ -143,6 +143,7 @@ final class ChartModel {
     /// Publishes only the changed tail of `working` into `candleBuffer` at most once per frame.
     /// Because `working` is never shared out by value, subsequent merges mutate in place without copying up to 5,000 candles.
     private func publish() {
+        guard publishScheduled else { return }
         publishScheduled = false
         lastPublish = .now
         let from = min(dirtyFrom, candleBuffer.count, working.count)
