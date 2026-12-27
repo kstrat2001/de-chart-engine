@@ -185,7 +185,9 @@ public struct ChartView: View {
                             viewport: viewport,
                             size: geo.size,
                             showsPriceLabels: style.showsPriceLabels,
-                            liveState: liveState
+                            liveState: liveState,
+                            background: style.background,
+                            showsLivePriceLabel: effects.isEnabled("live") && effects.bool("live", "label")
                         )
                     }
                 }
