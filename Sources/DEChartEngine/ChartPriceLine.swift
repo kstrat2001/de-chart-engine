@@ -134,6 +134,8 @@ struct PriceLinesOverlay: View {
 
     private struct TagBox {
         let item: ChartPriceLineLayout.PositionedLine
+        /// Index in positioned. Layout is keyed by this, not by the line's id, so repeated ids stay distinct.
+        let positionedIndex: Int
         let text: String
         let textSize: CGSize
         var width: CGFloat { textSize.width + 2 * PriceLinesOverlay.tagPadH }
@@ -206,48 +208,54 @@ struct PriceLinesOverlay: View {
 
         // Left tags
         var tags: [TagBox] = []
-        for item in positioned {
+        for (index, item) in positioned.enumerated() {
             guard let tag = item.line.tag, !tag.isEmpty else { continue }
             let (_, ts) = resolvedText(tag)
-            var box = TagBox(item: item, text: tag, textSize: ts, anchorY: 0)
+            var box = TagBox(item: item, positionedIndex: index, text: tag, textSize: ts, anchorY: 0)
             box.anchorY = clampY(item.y, half: box.height / 2)
             tags.append(box)
         }
         let tagPlaced = PriceLineLabelLayout.stack(
-            tags.map { .init(id: $0.item.line.id, anchorY: $0.anchorY, height: $0.height, price: $0.item.line.price) },
+            tags.enumerated().map { i, t in .init(id: String(i), anchorY: t.anchorY, height: t.height, price: t.item.line.price) },
             gap: Self.stackGap,
             bounds: 0...canvasSize.height
         )
-        let tagCenter = Dictionary(uniqueKeysWithValues: tagPlaced.map { ($0.id, $0.centerY) })
+        // Keyed by the tag's index in tags.
+        var tagCenter: [Int: CGFloat] = [:]
+        for placed in tagPlaced {
+            if let i = Int(placed.id) { tagCenter[i] = placed.centerY }
+        }
+        func tagY(_ i: Int) -> CGFloat { tagCenter[i] ?? tags[i].anchorY }
 
         // Where each line starts on the left: after its tag, or after the elbow of a moved tag.
-        var lineStart: [String: CGFloat] = [:]
-        struct Elbow { let id: String; let fromY: CGFloat; let toY: CGFloat; let chipRight: CGFloat; let color: Color }
+        // Keyed by index in positioned.
+        var lineStart: [Int: CGFloat] = [:]
+        struct Elbow { let tagIndex: Int; let fromY: CGFloat; let toY: CGFloat; let chipRight: CGFloat; let color: Color }
         var elbows: [Elbow] = []
         // Group moved tags into clusters of vertically adjacent moved tags so their elbows share one vertical.
-        let movedTags = tags.filter { t in abs((tagCenter[t.item.line.id] ?? t.anchorY) - t.anchorY) > 0.5 }
-            .sorted { (tagCenter[$0.item.line.id] ?? 0) < (tagCenter[$1.item.line.id] ?? 0) }
-        var clusterOf: [String: Int] = [:]
+        let movedTags = tags.indices.filter { i in abs(tagY(i) - tags[i].anchorY) > 0.5 }
+            .sorted { tagY($0) < tagY($1) }
+        var clusterOf: [Int: Int] = [:]
         var clusterRight: [Int: CGFloat] = [:]
         var cluster = -1
         var prevBottom: CGFloat = -.infinity
-        for t in movedTags {
-            let c = tagCenter[t.item.line.id] ?? t.anchorY
+        for i in movedTags {
+            let t = tags[i]
+            let c = tagY(i)
             if c - t.height / 2 > prevBottom + Self.stackGap + 1 { cluster += 1 }
-            clusterOf[t.item.line.id] = cluster
+            clusterOf[i] = cluster
             clusterRight[cluster] = max(clusterRight[cluster] ?? 0, Self.tagLeading + t.width)
             prevBottom = max(prevBottom, c + t.height / 2)
         }
-        for t in tags {
-            let id = t.item.line.id
+        for (i, t) in tags.enumerated() {
             let right = Self.tagLeading + t.width
-            if let k = clusterOf[id], let cr = clusterRight[k] {
+            if let k = clusterOf[i], let cr = clusterRight[k] {
                 let elbowX = cr + Self.elbowReach
-                lineStart[id] = elbowX
-                elbows.append(Elbow(id: id, fromY: tagCenter[id] ?? t.anchorY, toY: t.item.y.rounded() + 0.5,
+                lineStart[t.positionedIndex] = elbowX
+                elbows.append(Elbow(tagIndex: i, fromY: tagY(i), toY: t.item.y.rounded() + 0.5,
                                     chipRight: right, color: color(t.item.line.color)))
             } else {
-                lineStart[id] = right
+                lineStart[t.positionedIndex] = right
             }
         }
 
@@ -279,17 +287,22 @@ struct PriceLinesOverlay: View {
             }
         }
         let pillPlaced = PriceLineLabelLayout.placeAvoiding(
-            pills.map { .init(id: $0.item.line.id, anchorY: $0.anchorY, height: $0.height, price: $0.item.line.price) },
+            pills.enumerated().map { i, p in .init(id: String(i), anchorY: p.anchorY, height: p.height, price: p.item.line.price) },
             obstacles: liveObstacle.map { [$0] } ?? [],
             gap: Self.stackGap,
             bounds: 0...canvasSize.height
         )
-        let pillCenter = Dictionary(uniqueKeysWithValues: pillPlaced.map { ($0.id, $0.centerY) })
+        // placeAvoiding returns one placement per input, in input order, so zip by position.
+        var pillCenter: [Int: CGFloat] = [:]
+        for (i, placed) in pillPlaced.enumerated() where i < pills.count {
+            pillCenter[i] = placed.centerY
+        }
+        func pillY(_ i: Int) -> CGFloat { pillCenter[i] ?? pills[i].anchorY }
 
         var pillSpans: [(top: CGFloat, bottom: CGFloat)] = []
         if let liveSpan { pillSpans.append((liveSpan.top, liveSpan.bottom)) }
-        for p in pills {
-            let c = pillCenter[p.item.line.id] ?? p.anchorY
+        for (i, p) in pills.enumerated() {
+            let c = pillY(i)
             pillSpans.append((c - p.height / 2, c + p.height / 2))
         }
 
@@ -312,9 +325,9 @@ struct PriceLinesOverlay: View {
         }
 
         // 1. Price lines, starting after tags/elbows.
-        for item in positioned {
+        for (index, item) in positioned.enumerated() {
             let y = item.y.rounded() + 0.5
-            let startX = lineStart[item.line.id] ?? 0
+            let startX = lineStart[index] ?? 0
             var path = Path()
             path.move(to: CGPoint(x: startX, y: y))
             path.addLine(to: CGPoint(x: canvasSize.width, y: y))
@@ -324,7 +337,7 @@ struct PriceLinesOverlay: View {
 
         // 2. Elbows from moved left tags back to their price lines.
         for e in elbows {
-            guard let k = clusterOf[e.id], let cr = clusterRight[k] else { continue }
+            guard let k = clusterOf[e.tagIndex], let cr = clusterRight[k] else { continue }
             let elbowX = cr + Self.elbowReach
             var p = Path()
             p.move(to: CGPoint(x: e.chipRight, y: e.fromY))
@@ -334,8 +347,8 @@ struct PriceLinesOverlay: View {
         }
 
         // 3. Left tags: dark chips with a colored outline.
-        for t in tags {
-            let c = tagCenter[t.item.line.id] ?? t.anchorY
+        for (i, t) in tags.enumerated() {
+            let c = tagY(i)
             let rect = CGRect(x: Self.tagLeading, y: c - t.height / 2, width: t.width, height: t.height)
             let shape = Path(roundedRect: rect.insetBy(dx: Self.borderWidth / 2, dy: Self.borderWidth / 2), cornerRadius: Self.corner)
             ctx.fill(Path(roundedRect: rect, cornerRadius: Self.corner), with: .color(bg))
@@ -345,8 +358,8 @@ struct PriceLinesOverlay: View {
         }
 
         // 4. Right-axis pills and connectors for moved pills.
-        for p in pills {
-            let c = pillCenter[p.item.line.id] ?? p.anchorY
+        for (i, p) in pills.enumerated() {
+            let c = pillY(i)
             let rect = CGRect(x: canvasSize.width - Self.pillTrailing - p.width, y: c - p.height / 2, width: p.width, height: p.height)
             if abs(c - p.anchorY) > 0.5 {
                 let lineY = p.item.y.rounded() + 0.5

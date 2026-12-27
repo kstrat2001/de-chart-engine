@@ -87,16 +87,20 @@ public enum PriceLineLabelLayout {
         bounds: ClosedRange<CGFloat>
     ) -> [Placed] {
         // Place pills nearest an obstacle first so the ones closest to the live price get the closest slots.
-        let order = items.sorted { a, b in
+        // Order by input index so repeated ids stay separate items.
+        let order = items.indices.sorted { ia, ib in
+            let a = items[ia], b = items[ib]
             let da = obstacles.map { abs(($0.top + $0.bottom) / 2 - a.anchorY) }.min() ?? 0
             let db = obstacles.map { abs(($0.top + $0.bottom) / 2 - b.anchorY) }.min() ?? 0
             if da != db { return da < db }
             if a.anchorY != b.anchorY { return a.anchorY < b.anchorY }
-            return a.id < b.id
+            if a.id != b.id { return a.id < b.id }
+            return ia < ib
         }
         var taken = obstacles
-        var result: [String: Placed] = [:]
-        for item in order {
+        var result = [Placed?](repeating: nil, count: items.count)
+        for index in order {
+            let item = items[index]
             let half = item.height / 2
             func fits(_ c: CGFloat) -> Bool {
                 guard c - half >= bounds.lowerBound, c + half <= bounds.upperBound else { return false }
@@ -124,8 +128,8 @@ public enum PriceLineLabelLayout {
                 }
             }
             taken.append(Obstacle(centerY: center, height: item.height))
-            result[item.id] = Placed(id: item.id, anchorY: item.anchorY, centerY: center)
+            result[index] = Placed(id: item.id, anchorY: item.anchorY, centerY: center)
         }
-        return items.compactMap { result[$0.id] }
+        return result.compactMap { $0 }
     }
 }
