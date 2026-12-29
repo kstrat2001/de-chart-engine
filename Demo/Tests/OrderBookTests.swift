@@ -39,6 +39,9 @@ import UniformTypeIdentifiers
         await wait { model.orderBook.history.count == 3 && model.orderBook.recordingSince != nil }
         #expect(model.orderBook.history.restingSize(at: time, price: 47_990)?.side == .bid)
         #expect(model.orderBook.note(isLive: true).contains("The feed has no history"))
+        // The book doesn't depend on the candle interval, and what was recorded can't be loaded again.
+        model.interval = .m5
+        #expect(model.orderBook.recordingSince != nil && model.orderBook.history.count == 3)
         model.symbol = MarketSymbol("ETH")
         await wait { model.orderBook.history.restingSize(at: time, price: 2_010) != nil }
         #expect(model.orderBook.history.restingSize(at: time, price: 2_010)?.side == .ask)

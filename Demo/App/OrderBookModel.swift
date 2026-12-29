@@ -13,8 +13,15 @@ final class OrderBookModel {
     /// When the first live snapshot arrived. `nil` for replays and while waiting.
     private(set) var recordingSince: Date?
     @ObservationIgnored private var task: Task<Void, Never>?
+    /// The live market being recorded.
+    @ObservationIgnored private var liveSymbol: MarketSymbol?
+
+    deinit { task?.cancel() }
 
     func restart(source: any MarketDataSource, symbol: MarketSymbol, isLive: Bool) {
+        // Another candle interval shows the same book, and what was recorded live can't be loaded again.
+        if isLive, liveSymbol == symbol { return }
+        liveSymbol = isLive ? symbol : nil
         let previous = task
         previous?.cancel()
         recordingSince = nil
