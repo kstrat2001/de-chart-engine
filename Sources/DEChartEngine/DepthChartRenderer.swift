@@ -61,6 +61,7 @@ public final class DepthChartRenderer {
 
     let core: DepthRenderCore
     private var displayLink: ChartDisplayLinkDriver?
+    private var scale: CGFloat = 2
 
     public init() {
         core = DepthRenderCore()
@@ -101,6 +102,8 @@ extension DepthChartRenderer: ChartLayerRenderer {
     }
 
     func setScale(_ scale: CGFloat) {
-        core.update { if $0.scale != Float(scale) { $0.scale = Float(scale) } }
+        guard scale != self.scale else { return }
+        self.scale = scale
+        core.update { $0.scale = Float(scale) }
     }
 }

@@ -352,9 +352,14 @@ vertex LineOut depth_line_vertex(uint vid [[vertex_id]],
     float2 a = depthToPx(price, riser ? before : after, u);
     float2 b = depthToPx(riser && !chord ? price : next, after, u);
 
+    // Between the best prices of two books, levels grow from nothing or shrink to it. They get a line only while they
+    // stand clear of the bottom edge, or a flat one would flash up along it. Levels in both books always have theirs.
+    float2 ends = levels[iid].yz * u.viewportSize.y / (u.yHi - u.yLo);
+    bool stands = min(ends.x, ends.y) > 0.0 || mix(ends.x, ends.y, du.blend) > min(1.0, max(ends.x, ends.y) * 0.5);
+
     LineOut out;
-    if (chord && !riser) {
-        out.position = float4(-2.0, -2.0, 0.0, 1.0); // the chord needs one segment, not two
+    if (!stands || (chord && !riser)) { // a chord needs one segment, not two
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
         out.px = out.a = out.b = float2(0.0);
         return out;
     }

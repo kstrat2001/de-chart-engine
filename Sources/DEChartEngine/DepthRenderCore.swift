@@ -224,7 +224,8 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
         var size: SIMD2<Float>
         var scale: Float
         var effects: ChartEffects
-        var hasMid: Bool
+        /// Decimals of the prices, which set how far apart the price lines are; nil without a mid price.
+        var priceDigits: Int?
     }
 
     private let inputs = OSAllocatedUnfairLock(initialState: (value: DepthInputs(), revision: 0))
@@ -304,7 +305,6 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
         presented = nil
         #if !targetEnvironment(simulator)
         if let queue, residentLayer !== layer {
-            if let old = residentLayer { queue.removeResidencySet(old.residencySet) }
             queue.addResidencySet(layer.residencySet)
             residentLayer = layer
         }
@@ -449,7 +449,7 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
         if bidLine.fillTopAlpha > 0.001 { frame.fills = frame.lines }
         frame.lines += [add(scene.bids, glow(bidLine), chords: true), add(scene.asks, glow(askLine), chords: true)]
 
-        let key = GridKey(camera: camera, sizeMax: picture.sizeMax, size: size, scale: scale, effects: state.effects, hasMid: scene.book?.mid != nil)
+        let key = GridKey(camera: camera, sizeMax: picture.sizeMax, size: size, scale: scale, effects: state.effects, priceDigits: scene.book?.mid == nil ? nil : scene.book?.priceDigits)
         if slots[index].gridKey != key {
             let lines = Self.gridLines(picture, effects: state.effects, size: size, scale: scale)
             lines.withUnsafeBytes { raw in

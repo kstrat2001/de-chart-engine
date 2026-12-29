@@ -1,7 +1,9 @@
 import CoreGraphics
 import Foundation
 import Metal
+import QuartzCore
 import Testing
+import os
 @testable import DEChartEngine
 
 /// Checks what is drawn where, on offscreen frames.
@@ -145,6 +147,31 @@ import Testing
         #expect(still.rows(at: 100, where: Self.green).allSatisfy { abs(Double($0) + 0.5 - y(60, of: 80, height: 500)) <= 1.5 })
     }
 
+    /// Levels that are gone, or haven't begun to grow, leave no line along the bottom.
+    @Test func movedLevelsLeaveNothingBehind() throws {
+        let before = DepthSample.book(bids: [(99, 20), (96, 5)], asks: [(101, 20), (103, 0.01), (106, 60)])
+        let after = DepthSample.book(bids: [(97, 0.02), (95, 25)], asks: [(98, 30), (106, 50)])
+        func still(_ book: OrderBookSnapshot) throws -> [UInt8] {
+            let renderer = try plain(book, range: 0.1)
+            return try ChartRendererTests.pixels(try #require(renderer.snapshot(width: 400, height: 500, scale: 1)))
+        }
+        let renderer = try plain(before, range: 0.1)
+        func frame(_ time: Double) throws -> [UInt8] {
+            try ChartRendererTests.pixels(try #require(renderer.snapshot(width: 400, height: 500, scale: 1, time: time, animated: true)))
+        }
+        for t in stride(from: 0.0, through: 3, by: 0.1) { _ = try frame(t) }
+        #expect(try frame(3.1) == still(before))
+        renderer.book = after
+        for t in stride(from: 3.2, through: 7, by: 0.1) { _ = try frame(t) }
+        #expect(try frame(7.1) == still(after))
+        // The moment another book arrives, the picture is still the old one: nothing pops up at its prices.
+        renderer.book = before
+        #expect(try frame(7.1) == still(after))
+        // But a tiny level at the touch is drawn, however low.
+        let tiny = try Pixels(try #require(try plain(after, range: 0.1).snapshot(width: 400, height: 500, scale: 1)))
+        #expect(!tiny.rows(at: 120, where: { $0.g > 100 }).isEmpty)
+    }
+
     /// Every frame slot must be brought up to date, whichever one draws next.
     @Test func reusedSlotsMatchAFreshRenderer() throws {
         let old = try plain(DepthSample.realistic(levels: 100), fill: true)
@@ -237,6 +264,61 @@ import Testing
         // A pulsing glow keeps drawing.
         renderer.effects = ChartPreset.ember.effects
         #expect(!renderer.core.isIdle)
+    }
+
+    /// The on-screen path, on a layer that is in no window: frames are drawn while the book eases, then none until something changes.
+    @Test func drawsToALayerOnlyWhileSomethingMoves() throws {
+        let renderer = try plain(Self.simple)
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 200, height: 100)
+        renderer.core.configure(layer: layer)
+        let frames = OSAllocatedUnfairLock(initialState: 0)
+        renderer.core.onTiming = { _, _ in frames.withLock { $0 += 1 } }
+        func present(_ count: Int, from time: Double) throws -> Int {
+            frames.withLock { $0 = 0 }
+            for i in 0..<count {
+                try autoreleasepool {
+                    let drawable = try #require(layer.nextDrawable())
+                    let now = time + Double(i) / 20
+                    renderer.core.renderToDrawable(drawable, startedAt: now, waitEnded: now)
+                }
+            }
+            return frames.withLock { $0 }
+        }
+        #expect(try present(40, from: 10) > 4)
+        #expect(try present(5, from: 12) == 0)
+        // Assigning the same values is not a change; a new book, look or zoom is.
+        renderer.book = Self.simple
+        let sameStyle = renderer.style
+        renderer.style = sameStyle
+        renderer.setScale(2)
+        #expect(try present(5, from: 13) == 0)
+        renderer.book = DepthSample.book(bids: [(99, 12)], asks: [(101, 20)])
+        #expect(try present(40, from: 14) > 2)
+        #expect(try present(5, from: 17) == 0)
+        renderer.style.ask = [0, 0, 1, 1]
+        #expect(try present(5, from: 18) >= 1)
+        layer.drawableSize = CGSize(width: 220, height: 100)
+        #expect(try present(5, from: 19) >= 1)
+    }
+
+    @Test func theDisplayLinkDrawsAndStops() async throws {
+        let renderer = try plain(Self.simple)
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 200, height: 100)
+        let frames = OSAllocatedUnfairLock(initialState: 0)
+        renderer.core.onTiming = { _, _ in frames.withLock { $0 += 1 } }
+        renderer.startDisplayLink(layer: layer, scale: 2, maximumFPS: 60)
+        #expect(layer.device != nil && layer.pixelFormat == ChartRenderCore.pixelFormat)
+        try await Task.sleep(for: .milliseconds(400))
+        let drawn = frames.withLock { $0 }
+        #expect(drawn > 0)
+        renderer.stopDisplayLink()
+        try await Task.sleep(for: .milliseconds(100))
+        renderer.style.ask = [0, 0, 1, 1]
+        let stopped = frames.withLock { $0 }
+        try await Task.sleep(for: .milliseconds(100))
+        #expect(frames.withLock { $0 } == stopped)
     }
 
     /// The Simulator's shaders are the same source with other options; they must at least compile and hold every function.
