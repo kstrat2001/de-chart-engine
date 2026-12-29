@@ -68,6 +68,7 @@ struct DEChartApp: App {
 ///     --clean                  hide controls for clean capture
 ///     --captions               show step captions during the showcase
 ///     --snapshot <file.png>    render offscreen once data loads, write a PNG, quit
+///     --playback-speed <x>     play the loaded history back at x times market speed
 ///     --perf                   show the performance HUD and log frame timing every two seconds
 ///     --front                  float the window above others without taking focus (macOS)
 struct LaunchOptions {
@@ -84,6 +85,7 @@ struct LaunchOptions {
     var windowSize: CGSize?
     var perf = false
     var front = false
+    var playbackSpeed: Double?
 
     init(arguments: [String]) {
         func value(_ flag: String) -> String? {
@@ -117,6 +119,7 @@ struct LaunchOptions {
         snapshotPath = value("--snapshot")
         perf = arguments.contains("--perf")
         front = arguments.contains("--front")
+        playbackSpeed = value("--playback-speed").flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
     }
 }
 
@@ -140,7 +143,7 @@ enum AppEnvironment {
     nonisolated static func makeSource(_ kind: DataSourceKind) -> any MarketDataSource {
         switch kind {
         case .live: HyperliquidSource()
-        case .replay: ReplaySource.synthetic(count: 1_200, seed: 7, speed: 60, historyCount: 500, ticksPerCandle: 40)
+        case .replay: ReplaySource.synthetic(count: 20_000, seed: 7, speed: 60, historyCount: 500, ticksPerCandle: 40)
         }
     }
 }

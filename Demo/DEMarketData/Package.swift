@@ -7,8 +7,12 @@ let package = Package(
     products: [
         .library(name: "DEMarketData", targets: ["DEMarketData"]),
     ],
+    dependencies: [
+        // Named, because a checkout's folder can have any name.
+        .package(name: "DEChartEngine", path: "../.."),
+    ],
     targets: [
-        .target(name: "DEMarketData"),
+        .target(name: "DEMarketData", dependencies: [.product(name: "DEChartEngine", package: "DEChartEngine")]),
         .testTarget(name: "DEMarketDataTests", dependencies: ["DEMarketData"]),
     ]
 )
