@@ -45,7 +45,8 @@ public final class ChartPlayback {
 
     // MARK: What to show
 
-    /// The candles up to the playhead, for `ChartView(candleBuffer:version:)`.
+    /// The candles up to the playhead, for `ChartView(candleBuffer:version:)`. Only read it: playback owns the contents,
+    /// and replaces anything written from outside the next time the playhead moves.
     public let candleBuffer = ChartCandleBuffer(maxCandles: .max)
     /// The current version of `candleBuffer`.
     public private(set) var version: UInt64 = 0
@@ -64,17 +65,23 @@ public final class ChartPlayback {
     /// Number of candles that are already there when playback starts, restarts or loops.
     public var leadIn: Int
     /// Seconds of market time per second. Changing it never moves the playhead.
+    ///
+    /// `load` keeps what you set last: a `speed` stays the same speed, and `candlesPerSecond` the same number of
+    /// candles. If you set neither, every history plays 4 candles per second.
     public var speed: Double {
-        get { storedSpeed }
-        set {
-            guard newValue.isFinite else { return }
-            storedSpeed = min(max(newValue, Self.speedRange.lowerBound), Self.speedRange.upperBound)
+        get {
+            let speed = switch rate {
+            case .speed(let speed): speed
+            case .pace(let candlesPerSecond): candlesPerSecond * interval
+            }
+            return min(max(speed, Self.speedRange.lowerBound), Self.speedRange.upperBound)
         }
+        set { if newValue.isFinite { rate = .speed(newValue) } }
     }
     /// `speed` as candles per second.
     public var candlesPerSecond: Double {
         get { speed / interval }
-        set { speed = newValue * interval }
+        set { if newValue.isFinite { rate = .pace(newValue) } }
     }
     /// The market time at the playhead, or nil without a history. Filter other time series by it to let them follow
     /// (see `past(_:by:)`).
@@ -86,7 +93,8 @@ public final class ChartPlayback {
     /// `position` for text and scrubbers: while playing it changes 30 times a second instead of every frame.
     private(set) var displayedPosition = 0.0
 
-    private var storedSpeed: Double = 1
+    private enum Rate { case speed(Double), pace(Double) }
+    private var rate = Rate.pace(4)
     @ObservationIgnored private var exactPosition = 0.0
     @ObservationIgnored private var sinceDisplayed = 0.0
     /// Number of candles in the buffer that equal the history.
@@ -118,18 +126,20 @@ public final class ChartPlayback {
         self.seed = seed
         self.clock = clock
         load(candles, interval: interval, detail: detail)
-        self.speed = speed ?? 4 * self.interval
+        if let speed { self.speed = speed }
         clock.onFrame = { [weak self] time in self?.frame(at: time) ?? false }
     }
 
-    /// Replaces the history and pauses at its start. `speed` stays as it is.
+    /// Replaces the history and pauses at its start. See `speed` for what happens to it.
+    /// - Parameter interval: seconds per candle. `nil` takes the usual distance between the candles, or keeps the last
+    ///   interval when there are fewer than two.
     public func load(_ candles: [ChartCandle], interval: TimeInterval? = nil, detail: Detail? = nil) {
         pause()
         history = Self.usable(candles)
         if let interval, interval.isFinite, interval > 0 {
             self.interval = interval
-        } else {
-            self.interval = Self.usualGap(history) ?? 60
+        } else if let gap = Self.usualGap(history) {
+            self.interval = gap
         }
         switch detail {
         case .candles(let finer):
@@ -253,16 +263,22 @@ public final class ChartPlayback {
     }
 
     /// A viewport binding for `ChartView` that glides with the forming candle while it follows the latest one,
-    /// instead of moving on by a whole candle at a time. A viewport the user has panned away stays where it is.
+    /// instead of moving on by a whole candle at a time. A viewport the user has panned away stays where it is, unless a
+    /// seek or a loop leaves it without any candle: then the chart follows the playhead again.
     public func gliding(_ viewport: Binding<ChartViewport>) -> Binding<ChartViewport> {
-        let offset = position > 0 ? position - position.rounded(.up) : -1
+        let count = history.isEmpty ? 0 : max(position.rounded(.up), 1), offset = position - count
         return Binding {
             var shown = viewport.wrappedValue
+            if shown.isEmpty(candleCount: Int(count)) {
+                shown.rightEdge = nil
+                shown.lostItsCandles = true
+            }
             shown.followOffset = offset
             return shown
         } set: { new in
             var stored = new
             stored.followOffset = 0
+            stored.lostItsCandles = false
             viewport.wrappedValue = stored
         }
     }
@@ -290,6 +306,7 @@ public final class ChartPlayback {
         } else {
             nil // exactly between two candles: the next one hasn't opened yet
         }
+        if candleBuffer.version != version { completeCount = 0 } // someone else wrote to the buffer
         let from = min(completeCount, complete)
         let new = candleBuffer.applyPlayback(from: from, complete: history[from..<complete], forming: forming, jumps: jumps,
                                              candlesPerSecond: candlesPerSecond)

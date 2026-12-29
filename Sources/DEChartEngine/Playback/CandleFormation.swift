@@ -81,10 +81,12 @@ struct CandleFormation {
         append(0, price: candle.open, volume: 0)
         let hasVolume = parts.contains { $0.volume > 0 && $0.volume.isFinite }
         let steps = min(max(Self.steps / parts.count, 4), Self.steps)
-        reserve(partDuration > 0 ? parts.count * (steps + 1) : parts.count)
+        reserve(partDuration > 0 ? parts.count * (steps + 2) : parts.count)
         var traded = 0.0
         for part in parts {
             let start = part.time.timeIntervalSince(candle.time) / duration
+            // Nothing traded since the part before: without this point, the price would drift toward the next one early.
+            if interpolates, let price = prices.last { append(start, price: price, volume: hasVolume ? traded : start) }
             let volume = part.volume.isFinite ? max(part.volume, 0) : 0
             if partDuration > 0 {
                 let length = partDuration / duration

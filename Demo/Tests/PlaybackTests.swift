@@ -49,6 +49,17 @@ import Testing
         #expect(!demo.playback.isPlaying && demo.playback.history.count == 120)
     }
 
+    @Test func thePaceIsTheSameEveryTime() {
+        let model = ChartModel(sourceKind: .replay, makeSource: { _ in ReplaySource.synthetic(count: 3_000, seed: 7) })
+        let demo = DemoPlayback(), look = look()
+        model.interval = .m15
+        for _ in 0..<3 {
+            demo.setActive(true, model: model, look: look)
+            #expect(demo.playback.candlesPerSecond == 4)
+            demo.setActive(false, model: model, look: look)
+        }
+    }
+
     /// A live source has no recording: playback takes what the model has loaded.
     @Test func waitsForLoadedHistory() async throws {
         let model = ChartModel(sourceKind: .live, makeSource: { _ in LoadedSource() })
