@@ -60,7 +60,7 @@ import os
         }
     }
 
-    /// A day of Hyperliquid's book: 20 levels a side, two snapshots a second.
+    /// A day of a book with 20 levels a side, at one and at two snapshots a second.
     @Test(.enabled(if: enabled)) func memoryForADay() {
         let minutes = 1_440
         let scene = HeatmapScene(candles: minutes, booksPerCandle: 120, levels: 20, bucket: 10)

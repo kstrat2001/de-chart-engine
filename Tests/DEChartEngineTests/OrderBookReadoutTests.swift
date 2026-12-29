@@ -38,6 +38,10 @@ import Testing
         // Zoomed out, a point covers several snapshots and reports the largest, like the pixel does.
         let far = ChartViewport(visibleCount: 400, rightEdge: 400)
         #expect(try #require(probe(10.4, 300, history, viewport: far)).size > 200)
+        // The same on the price axis: a point covers 10 prices here, and the pointer sits 4 beside the wall.
+        let coarse = OrderBookProbe.resting(at: CGPoint(x: 220, y: 390.6), size: size, history: history, candles: candles,
+                                            viewport: ChartViewport(visibleCount: 20, rightEdge: 20), sampleCount: candles.count, priceRange: (0, 4_000))
+        #expect(try #require(coarse).price == 90)
     }
 
     @Test func summarizesTheNewestBookForVoiceOver() {

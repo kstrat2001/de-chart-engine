@@ -180,6 +180,7 @@ import Testing
         }
         #expect(strengths.min()! > 300 && strengths.max()! - strengths.min()! <= 2, "\(strengths)")
         // 200 to 218 buckets per pixel: only the price pyramid can still find the wall.
+        let strength = strengths[0]
         strengths = []
         for step in 0..<10 {
             let span = 80_000 + Double(step) * 800
@@ -188,7 +189,14 @@ import Testing
             let y = Int(400 * (1 - 4_800 / span))
             strengths.append(((y - 3)...(y + 3)).map { image.light(300, $0) }.max() ?? 0)
         }
-        #expect(strengths.min()! > 300, "\(strengths)")
+        #expect(strengths.allSatisfy { abs($0 - strength) <= 2 }, "\(strengths), before \(strength)")
+    }
+
+    /// Snapshots that arrive before their candle have no place on the axis yet.
+    @Test func snapshotsAheadOfTheNewestCandleWait() throws {
+        let history = OrderBookHistory(bucketSize: 1)
+        for i in 0..<60 { history.append(makeBook(at: Double(i) * 15, levels: 15)) } // 15 minutes, 10 candles
+        #expect(try Self.draw(Self.renderer(Self.candles(10), history)).litColumns(row: 300) == Array(0..<400))
     }
 
     @Test func appendingLiveMatchesABulkLoad() throws {
