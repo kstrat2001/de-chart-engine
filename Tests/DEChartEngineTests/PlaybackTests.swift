@@ -204,6 +204,16 @@ enum PlaybackSamples {
         #expect(playback.candleBuffer.snapshot() == candles)
     }
 
+    @Test func slowPlaybackUpdatesOnlyWhatCanBeSeen() {
+        let playback = make(PlaybackSamples.candles(10), speed: 0.25)
+        playback.play()
+        clock.tick(after: 1)
+        let before = playback.version
+        clock.run(60, frame: 1.0 / 120)                 // a quarter of a candle in 7,200 frames
+        #expect(abs(playback.position - 0.25) < 0.001)
+        #expect(playback.version - before <= 500)
+    }
+
     @Test func playAtTheEndStartsOver() {
         let playback = make(PlaybackSamples.candles(10), leadIn: 4)
         #expect(playback.position == 4)
@@ -257,9 +267,10 @@ enum PlaybackSamples {
             #expect(playback.position == position)
             expectConsistent(playback)
         }
+        playback.seek(toProgress: 0.5)
         playback.seek(to: Date(timeIntervalSince1970: .nan))
         playback.seek(toProgress: .nan)
-        #expect(playback.position == 100)
+        #expect(playback.position == 50)
         playback.seek(toProgress: -3)
         #expect(playback.position == 0)
     }
@@ -362,6 +373,10 @@ enum PlaybackSamples {
         #expect(abs(shown(901).volume - h.volume * 3 / 8) < 1e-9)
         #expect(shown(2_701).low == h.low && shown(2_701).close == h.low)
         #expect(shown(3_600) == h)
+        // A trade far outside of the candle's range doesn't stretch it.
+        let outlier = make(hours, detail: .trades([.init(time: t, price: h.high * 3, size: 1), .init(time: t + 1_800, price: 0, size: 1)]))
+        outlier.seek(to: t.addingTimeInterval(1_900))
+        #expect(outlier.candleBuffer.last!.high == h.high && outlier.candleBuffer.last!.low == h.low)
         // Hours without detail still form.
         playback.seek(to: hours[0].time.addingTimeInterval(1_800))
         #expect(playback.candleBuffer.last!.high > playback.candleBuffer.last!.low)
@@ -537,6 +552,56 @@ enum PlaybackSamples {
         _ = try frame(renderer, animated: false)
         let settled = state.snapshot.axisMax!
         #expect(before < early && early < settled - 1_000)
+    }
+
+    /// Many candles in one frame are still the same data moving on, not a new data set to snap to.
+    @Test func fastPlaybackEasesTheAxisToo() throws {
+        var candles = PlaybackSamples.candles(300)
+        candles[205].high += 9_000
+        let playback = ChartPlayback(candles: candles, speed: 60 * 40, leadIn: 200, clock: ManualClock())
+        let (renderer, state) = try renderer(playback, visible: 200)
+        for _ in 0..<2 { playback.advance(by: 0.001); _ = try frame(renderer) }
+        let before = state.snapshot.axisMax!
+        playback.advance(by: 0.2)                       // 8 candles
+        usleep(12_000)
+        _ = try frame(renderer)
+        let early = state.snapshot.axisMax!
+        _ = try frame(renderer, animated: false)
+        #expect(before < early && early < state.snapshot.axisMax! - 100)
+    }
+
+    /// With a new candle in every frame, each must be drawn at its own close, not still growing from its open.
+    @Test func fastPlaybackDrawsFinishedCandles() throws {
+        let playback = ChartPlayback(candles: PlaybackSamples.candles(300), speed: 60 * 60, leadIn: 200, clock: ManualClock())
+        let (renderer, state) = try renderer(playback)
+        _ = try frame(renderer)
+        var missing = 0.0, moved = 0.0
+        for _ in 0..<40 {
+            playback.advance(by: 1.0 / 60)
+            usleep(12_000)
+            _ = try frame(renderer)
+            let shown = state.snapshot, newest = playback.candleBuffer.last!
+            missing += abs(shown.axisMin! + shown.yFraction * (shown.axisMax! - shown.axisMin!) - newest.close)
+            moved += abs(newest.close - newest.open)
+        }
+        #expect(missing < moved * 0.1)
+    }
+
+    @Test func motionLimitsTheSmoothing() {
+        let live = ChartBufferMotion()
+        #expect(live.candleSmoothing(0.6) == 0.6 && live.axisSmoothing(1.5, visibleCount: 100) == 1.5)
+        let slow = ChartBufferMotion(candlesPerSecond: 0.5), fast = ChartBufferMotion(candlesPerSecond: 100)
+        #expect(slow.candleSmoothing(0.12) == 0.12 && slow.axisSmoothing(0.35, visibleCount: 100) == 0.35)
+        #expect(fast.candleSmoothing(0.12) == 0.005 && fast.axisSmoothing(0.35, visibleCount: 100) == 0.05)
+    }
+
+    /// The render thread may see a seek's motion before the seek's data. The snap must wait for the data.
+    @Test func aJumpWaitsForItsData() {
+        var motion = ChartBufferMotion()
+        let seek = ChartBufferMotion(lastJump: 8, candlesPerSecond: 1)
+        let snaps = [7, 8, 9].map { motion.adopt(seek, synced: $0) }
+        #expect(snaps == [false, true, false])
+        #expect(motion == seek)
     }
 
     /// At high speed the axis keeps up: the newest candle is never drawn outside of the chart for long.

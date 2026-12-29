@@ -6,13 +6,14 @@ struct ContentView: View {
     @Bindable var model: ChartModel
     @Bindable var look: LookModel
     let showcase: Showcase
+    @State private var playback = DemoPlayback()
 
     private var panelVisible: Bool { look.showsEffectsPanel && !look.cleanCapture }
 
     var body: some View {
         VStack(spacing: 0) {
             if !look.cleanCapture {
-                Toolbar(model: model, look: look, showcase: showcase)
+                Toolbar(model: model, look: look, showcase: showcase, playback: playback)
                 Divider()
             }
             HStack(spacing: 0) {
@@ -32,7 +33,7 @@ struct ContentView: View {
                     .allowsHitTesting(panelVisible)
                     .overlay(alignment: .trailing) { if panelVisible { Rectangle().fill(.white.opacity(0.1)).frame(width: 1) } }
                 // Its own view, so chart data, effects and viewport changes don't re-evaluate this body.
-                ChartPane(model: model, look: look)
+                ChartPane(model: model, look: look, playback: playback)
             }
             .animation(.smooth(duration: 0.35), value: panelVisible)
         }
@@ -40,6 +41,7 @@ struct ContentView: View {
         #if os(macOS)
         .background(WindowSizer(size: AppEnvironment.launch.windowSize))
         #endif
+        .demoPlayback(playback, model: model, look: look, showcase: showcase)
         .task {
             model.start()
             if AppEnvironment.launch.showcase { showcase.start(model: model, look: look) }
@@ -58,13 +60,28 @@ struct ContentView: View {
 private struct ChartPane: View {
     @Bindable var model: ChartModel
     @Bindable var look: LookModel
+    let playback: DemoPlayback
 
     var body: some View {
+        if playback.isActive {
+            PlaybackPane(playback: playback.playback, model: model, look: look)
+                .overlay(alignment: .topTrailing) { hud }
+        } else {
+            live
+        }
+    }
+
+    private var live: some View {
         ChartView(candleBuffer: model.candleBuffer, version: model.candleVersion, viewport: $look.viewport,
                   series: look.series, effects: look.effects, style: look.style,
                   title: "\(model.symbol.displayName) · \(model.interval.rawValue)")
             .overlay(alignment: .bottomLeading) { caption }
-            .overlay(alignment: .topTrailing) { if look.showsPerfHUD { ChartPerfHUD().padding(.top, 8).padding(.trailing, 64) } }
+            .overlay(alignment: .topTrailing) { hud }
+    }
+
+    @ViewBuilder
+    private var hud: some View {
+        if look.showsPerfHUD { ChartPerfHUD().padding(.top, 8).padding(.trailing, 64) }
     }
 
     @ViewBuilder
@@ -90,6 +107,7 @@ private struct Toolbar: View {
     @Bindable var model: ChartModel
     @Bindable var look: LookModel
     let showcase: Showcase
+    let playback: DemoPlayback
 
     var body: some View {
         HStack(spacing: 8) {
@@ -121,8 +139,7 @@ private struct Toolbar: View {
             }
             .labelsHidden()
             .frame(width: 64)
-            .disabled(model.sourceKind == .replay)
-            .help(model.sourceKind == .replay ? "Replay plays its recording's own interval" : "Candle interval")
+            .help("Candle interval")
 
             Picker("Series", selection: Binding(get: { look.series }, set: { look.series = $0; look.edited() })) {
                 Image(systemName: "chart.bar.xaxis").tag(ChartSeries.candles).help("Candles")
@@ -134,9 +151,15 @@ private struct Toolbar: View {
             .frame(width: 112)
             .help("Series")
 
+            Toggle(isOn: Binding { playback.isActive } set: { playback.setActive($0, model: model, look: look) }) {
+                Label("Playback", systemImage: "clock.arrow.circlepath")
+            }
+            .toggleStyle(.button)
+            .help("Play the loaded history back")
+
             Spacer()
 
-            if let price = model.lastPrice {
+            if !playback.isActive, let price = model.lastPrice {
                 Text(price, format: .number.precision(.significantDigits(6)))
                     .font(.title3.monospacedDigit().bold())
                     .lineLimit(1)

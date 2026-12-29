@@ -31,7 +31,7 @@ public struct ChartPlaybackControls: View {
                     Spacer(minLength: 0)
                     Playhead(playback: playback)
                     Spacer(minLength: 0)
-                    SpeedMenu(playback: playback)
+                    SpeedMenu(playback: playback, showsPace: false)
                 }
             }
         }
@@ -140,6 +140,8 @@ private struct TransportButtons: View {
 
 private struct Playhead: View {
     let playback: ChartPlayback
+    /// The widest text so far, so the scrubber beside it doesn't jitter as the date changes.
+    @State private var width: CGFloat = 0
 
     var body: some View {
         let text = playback.time(at: playback.displayedPosition).map { PlaybackText.time($0, interval: playback.interval) } ?? "No data"
@@ -147,6 +149,8 @@ private struct Playhead: View {
             .font(.callout.monospacedDigit())
             .lineLimit(1)
             .fixedSize()
+            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = max(width, $0) }
+            .frame(minWidth: width, alignment: .leading)
             .accessibilityHidden(true) // the scrubber says it
     }
 }
@@ -207,6 +211,7 @@ private struct Scrubber: View {
 
 private struct SpeedMenu: View {
     let playback: ChartPlayback
+    var showsPace = true
 
     var body: some View {
         Menu {
@@ -221,7 +226,7 @@ private struct SpeedMenu: View {
         } label: {
             HStack(spacing: 6) {
                 Text(PlaybackText.multiple(playback.speed)).fontWeight(.semibold)
-                Text(PlaybackText.pace(candlesPerSecond: playback.candlesPerSecond)).foregroundStyle(.secondary)
+                if showsPace { Text(PlaybackText.pace(candlesPerSecond: playback.candlesPerSecond)).foregroundStyle(.secondary) }
                 if playback.loops { Image(systemName: "repeat").imageScale(.small).foregroundStyle(.secondary) }
             }
             .font(.callout.monospacedDigit())

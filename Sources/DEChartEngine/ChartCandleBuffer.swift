@@ -10,6 +10,15 @@ struct ChartBufferMotion: Equatable, Sendable {
 
     var isPlayback: Bool { candlesPerSecond > 0 }
 
+    /// Takes over the buffer's motion after a sync up to `version`. Returns whether that data must be shown at once.
+    /// A jump that arrived after the sync belongs to the next one.
+    mutating func adopt(_ new: ChartBufferMotion, synced version: UInt64) -> Bool {
+        var new = new
+        if new.lastJump > version { new.lastJump = lastJump }
+        defer { self = new }
+        return new.lastJump != lastJump
+    }
+
     /// The forming candle must land well before the next one opens, or fast playback draws half-grown candles.
     func candleSmoothing(_ smoothing: Double) -> Double {
         isPlayback ? min(smoothing, 0.5 / candlesPerSecond) : smoothing
@@ -17,7 +26,7 @@ struct ChartBufferMotion: Equatable, Sendable {
 
     /// The axis must be much faster than the data moves through the view, or candles leave the top and bottom.
     func axisSmoothing(_ smoothing: Double, visibleCount: Double) -> Double {
-        isPlayback ? min(smoothing, 0.1 * visibleCount / candlesPerSecond) : smoothing
+        isPlayback ? min(smoothing, 0.05 * visibleCount / candlesPerSecond) : smoothing
     }
 }
 

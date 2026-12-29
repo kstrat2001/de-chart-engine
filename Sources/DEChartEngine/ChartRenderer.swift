@@ -786,11 +786,7 @@ final class ChartRenderCore: @unchecked Sendable {
                 syncedBufferID = bufferID
                 candleStart = candles.count
             }
-            var newMotion = buffer.motion
-            // A jump that arrived after the sync belongs to the next one.
-            if newMotion.lastJump > syncedBufferVersion ?? 0 { newMotion.lastJump = motion.lastJump }
-            jumps = jumps || (newMotion.lastJump != 0 && (since == nil || newMotion.lastJump != motion.lastJump))
-            motion = newMotion
+            if motion.adopt(buffer.motion, synced: syncedBufferVersion ?? 0) { jumps = true }
         } else {
             motion = ChartBufferMotion()
             syncedBufferID = nil
