@@ -44,7 +44,7 @@ final class Reel {
             Scene(caption: "Order book heatmap", duration: 4.4, effects: look("Classic") { $0.setEnabled(true, "heatmap") }, visible: 104),
             Scene(caption: "Lines that glow", duration: 3.6, series: .candlesAndLine, effects: look("Synthwave"), visible: 96),
             Scene(caption: "Your own effects, written in Metal", duration: 3.6, effects: look("CRT"), visible: 90),
-            Scene(caption: "3,000 candles on screen", duration: 5.4, series: .line, effects: look("Neon") {
+            Scene(caption: "3,000 candles on screen", detail: "0.1 ms of CPU time per frame on an M5 Max", duration: 5.4, series: .line, effects: look("Neon") {
                 $0.set(.float(9), "glow", "radius")
                 $0.set(.float(0.55), "glow", "intensity")
             }, visible: 3_000, pace: 260),
@@ -231,8 +231,12 @@ private struct ReelCaption: View {
             }
         }
         .shadow(color: .black.opacity(0.7), radius: 6)
-        .padding(.leading, 22)
-        .padding(.top, 18)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        // Keeps the text readable where the chart runs behind it.
+        .background(Color(red: 0.03, green: 0.035, blue: 0.05).opacity(0.72), in: RoundedRectangle(cornerRadius: 10))
+        .padding(.leading, 12)
+        .padding(.top, 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

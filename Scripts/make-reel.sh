@@ -23,8 +23,8 @@ ffmpeg -v error -y -framerate $fps -i "$out/frames/frame_%05d.png" -filter_compl
     -c:v libx264 -preset slow -crf 18 -color_primaries bt709 -color_trc bt709 -colorspace bt709 -movflags +faststart "$out/reel.mp4"
 
 mkdir -p "$out/small"
-ffmpeg -v error -y -i "$out/reel.mp4" -vf "fps=${WEBP_FPS:-20},scale=${WEBP_WIDTH:-960}:-1:flags=lanczos" "$out/small/%05d.png"
-python3 - "$out" "${WEBP_FPS:-20}" "${WEBP_QUALITY:-60}" <<'PY'
+ffmpeg -v error -y -i "$out/reel.mp4" -vf "fps=${WEBP_FPS:-15},scale=${WEBP_WIDTH:-880}:-1:flags=lanczos" "$out/small/%05d.png"
+python3 - "$out" "${WEBP_FPS:-15}" "${WEBP_QUALITY:-40}" <<'PY'
 import sys
 from pathlib import Path
 from PIL import Image
