@@ -278,6 +278,7 @@ public struct ChartView: View {
                 )
                 #endif
         }
+        .onChange(of: viewport.lostItsCandles, initial: true) { _, lost in if lost { viewport = viewport } }
     }
 
     private var content: ChartContent {
