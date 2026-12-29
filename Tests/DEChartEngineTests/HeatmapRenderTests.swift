@@ -151,6 +151,19 @@ import Testing
         #expect(strengths.max()! - strengths.min()! <= 2, "\(strengths)")
     }
 
+    /// The newest snapshots aren't merged into the coarse levels yet, and must show up at once all the same.
+    @Test func theNewestSnapshotsShowWhenZoomedOut() throws {
+        for count in [993, 1_000, 1_007, 1_023] {
+            let history = OrderBookHistory(bucketSize: 1)
+            for i in 0..<count { history.append(makeBook(at: Double(i) * 6, levels: 15, walls: i == count - 1 ? [90: 400] : [:])) }
+            let r = try Self.renderer(Self.candles(103), history, visible: 1_000, right: 1_000) // a pixel covers 12 snapshots
+            let image = try Self.draw(r)
+            let x = Int(Double(count) / 10 * 0.8)
+            func brightest(_ y: Int) -> Int { ((x - 2)...(x + 2)).map { image.light($0, y) }.max()! }
+            #expect(brightest(300) > brightest(320) + 100, "\(count) snapshots: \(brightest(300)) over \(brightest(320))")
+        }
+    }
+
     /// Zoomed out on the price axis a pixel covers several buckets; a one-bucket wall keeps at least one full row.
     @Test func aThinWallSurvivesACoarsePriceAxis() throws {
         let history = OrderBookHistory(bucketSize: 1)
@@ -166,6 +179,16 @@ import Testing
             strengths.append(((y - 3)...(y + 3)).map { image.light(300, $0) }.max() ?? 0)
         }
         #expect(strengths.min()! > 300 && strengths.max()! - strengths.min()! <= 2, "\(strengths)")
+        // 200 to 218 buckets per pixel: only the price pyramid can still find the wall.
+        strengths = []
+        for step in 0..<10 {
+            let span = 80_000 + Double(step) * 800
+            r.viewport = ChartViewport(visibleCount: 20, rightEdge: 20, manualPriceRange: 0...span)
+            let image = try Self.draw(r)
+            let y = Int(400 * (1 - 4_800 / span))
+            strengths.append(((y - 3)...(y + 3)).map { image.light(300, $0) }.max() ?? 0)
+        }
+        #expect(strengths.min()! > 300, "\(strengths)")
     }
 
     @Test func appendingLiveMatchesABulkLoad() throws {

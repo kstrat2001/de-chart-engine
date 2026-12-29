@@ -91,20 +91,9 @@ struct SeededGenerator: RandomNumberGenerator {
         #expect(patient.restingSize(at: bookStart.addingTimeInterval(300), price: 95) != nil)
     }
 
-    /// Every zoom level must hold the largest size of the snapshots and prices it covers, or a wall disappears when zoomed out.
-    @Test func coarseLevelsKeepTheLargestSize() throws {
-        var rng = SeededGenerator(state: 11)
-        let history = OrderBookHistory(bucketSize: 1)
-        var mid = 100.0
-        var books: [OrderBookSnapshot] = []
-        for i in 0..<2_500 {
-            mid += Double(Int.random(in: -2...2, using: &rng))
-            books.append(makeBook(at: Double(i), mid: mid, levels: 12, size: Double.random(in: 0.5...2, using: &rng),
-                                  walls: [mid - 5: Double.random(in: 1...500, using: &rng)]))
-        }
-        history.append(contentsOf: books)
-        var checked = 0
-        var first = 0
+    /// Compares every cell of every level with the snapshots it covers. Returns how many columns it checked.
+    private func checkLevels(_ history: OrderBookHistory, _ books: [OrderBookSnapshot]) -> Int {
+        var checked = 0, first = 0
         for segment in history.allSegments() {
             for level in 0..<segment.levelCount {
                 for column in 0..<segment.columnCount(level: level) {
@@ -120,14 +109,77 @@ struct SeededGenerator: RandomNumberGenerator {
                         var coarse: [Int: UInt16] = [:]
                         for (k, v) in expected { coarse[k >> (2 * priceLevel)] = max(coarse[k >> (2 * priceLevel)] ?? 0, v) }
                         let cells = segment.cells(level: level, column: column, priceLevel: priceLevel).mapValues { $0 & 0x7FFF }.filter { $0.value > 0 }
-                        if cells != coarse { Issue.record("level \(level) column \(column) price level \(priceLevel)"); return }
+                        if cells != coarse { Issue.record("level \(level) column \(column) price level \(priceLevel)"); return checked }
                         checked += 1
                     }
                 }
             }
             first += segment.count
         }
-        #expect(first == 2_500 && checked > 10_000)
+        #expect(first == books.count)
+        return checked
+    }
+
+    /// Every zoom level must hold the largest size of the snapshots and prices it covers, or a wall disappears when zoomed out.
+    @Test func coarseLevelsKeepTheLargestSize() throws {
+        var rng = SeededGenerator(state: 11)
+        let history = OrderBookHistory(bucketSize: 1)
+        var mid = 100.0
+        var books: [OrderBookSnapshot] = []
+        for i in 0..<2_500 {
+            mid += Double(Int.random(in: -2...2, using: &rng))
+            books.append(makeBook(at: Double(i), mid: mid, levels: 12, size: Double.random(in: 0.5...2, using: &rng),
+                                  walls: [mid - 5: Double.random(in: 1...500, using: &rng)]))
+        }
+        history.append(contentsOf: books)
+        #expect(checkLevels(history, books) > 10_000)
+    }
+
+    /// Runs cut short by a pause rarely hold a power of two of snapshots; the leftovers must reach every level too.
+    @Test func coarseLevelsAreCompleteAfterAPause() {
+        var rng = SeededGenerator(state: 4)
+        var books: [OrderBookSnapshot] = []
+        for (run, count) in [100, 37, 1, 7, 64, 3].enumerated() {
+            for i in 0..<count { books.append(makeBook(at: Double(run) * 10_000 + Double(i), levels: 6, walls: [97: Double.random(in: 2...90, using: &rng)])) }
+        }
+        let history = OrderBookHistory(bucketSize: 1)
+        history.append(contentsOf: books)
+        #expect(history.allSegments().map(\.count) == [100, 37, 1, 7, 64, 3])
+        #expect(checkLevels(history, books) > 1_000)
+    }
+
+    /// Books that suddenly grow or jump must start a new segment before they outgrow its memory or its price precision.
+    @Test func growingAndJumpingBooksStayInsideTheirSegment() {
+        func check(_ books: [OrderBookSnapshot], sourceLocation: SourceLocation = #_sourceLocation) {
+            let history = OrderBookHistory(bucketSize: 1)
+            history.append(contentsOf: books)
+            #expect(history.count == books.count, sourceLocation: sourceLocation)
+            for segment in history.allSegments() {
+                for level in 0..<segment.levelCount {
+                    for i in 0..<segment.columnCount(level: level) {
+                        let c = segment.column(level: level, i)
+                        guard c.rows > 0 else { continue }
+                        let end = Int(c.offset) + OrderBookPyramid.cellCount(low: Int(c.low), rows: Int(c.rows))
+                        if end > segment.storage.cellCapacity || c.rows > 8_192 || abs(Int(c.low) - segment.storage.referenceBucket) > 16_384 {
+                            Issue.record("level \(level) column \(i): \(c), capacity \(segment.storage.cellCapacity)", sourceLocation: sourceLocation)
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        check((0..<600).map { makeBook(at: Double($0), mid: 5_000, levels: $0 < 100 ? 2 : 1_000) })
+        check((0..<100).map { makeBook(at: Double($0), mid: $0 % 2 == 0 ? 5_000 : 25_000, levels: 1_000) })
+        // An empty first book says nothing about the price.
+        check([OrderBookSnapshot(time: bookStart, bids: [], asks: [])] + (1..<50).map { makeBook(at: Double($0), mid: 50_000_000) })
+    }
+
+    @Test func badLevelsDoNotSpoilTheirBucket() throws {
+        let history = OrderBookHistory(bucketSize: 1)
+        history.append(OrderBookSnapshot(time: bookStart, bids: [.nan, 5, -3, .infinity, 0].map { OrderBookLevel(price: 99, size: $0) },
+                                         asks: [-3, .nan, 7, .infinity].map { OrderBookLevel(price: 101, size: $0) }))
+        #expect(abs(try #require(history.restingSize(at: bookStart, price: 99)).size - 5) < 0.02)
+        #expect(abs(try #require(history.restingSize(at: bookStart, price: 101)).size - 7) < 0.02)
     }
 
     @Test func staysWithinTheMemoryBudgetAndDropsTheOldest() {

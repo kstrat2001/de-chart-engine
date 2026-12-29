@@ -403,10 +403,16 @@ vertex HeatmapOut heatmap_vertex(uint vid [[vertex_id]],
 {
     HeatmapColumn c = columns[iid];
     float2 q = quadCorner(vid);
-    uint t = c.startMs;
-    // A column lasts until the next one starts.
-    if (q.x > 0.5) t = iid + 1 < d.firstHeader + d.count ? columns[iid + 1].startMs : d.endMs;
-    float x = (heatmapPosition(d.startMs + long(t), u, h, d, times) - u.xLo) * u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
+    float pixels = u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
+    float x = (heatmapPosition(d.startMs + long(c.startMs), u, h, d, times) - u.xLo) * pixels;
+    if (q.x > 0.5) {
+        // A column lasts until the next one starts.
+        bool isLast = iid + 1 >= d.firstHeader + d.count;
+        uint t = isLast ? d.endMs : columns[iid + 1].startMs;
+        float end = (heatmapPosition(d.startMs + long(t), u, h, d, times) - u.xLo) * pixels;
+        // The last one may hold only a few snapshots. A full pixel keeps it from falling between two pixel centers.
+        x = isLast && end > x ? max(end, x + 1.0) : end;
+    }
 
     // Buckets are centered on their price.
     float row = q.y * float(c.rows);

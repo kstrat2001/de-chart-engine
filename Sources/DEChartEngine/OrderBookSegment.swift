@@ -27,6 +27,15 @@ enum OrderBookPyramid {
     /// Upper bound of cellCount for any alignment.
     static func cellBound(rows: Int) -> Int { rows + rows / 3 + 2 * levels }
 
+    /// Raises each cell of `to` to the larger size of the two.
+    static func merge(_ from: UnsafeMutablePointer<UInt16>, into to: UnsafeMutablePointer<UInt16>, rows: Int) {
+        var i = 0
+        while i < rows {
+            if from[i] & 0x7FFF > to[i] & 0x7FFF { to[i] = from[i] }
+            i += 1
+        }
+    }
+
     /// Fills levels 1... from level 0, which starts at `cells`.
     /// Plain while loops here and in the merge: they run per cell, and range iteration is many times slower in debug builds.
     static func build(_ cells: UnsafeMutablePointer<UInt16>, low: Int, rows: Int) {
@@ -140,6 +149,17 @@ struct OrderBookSegment: @unchecked Sendable {
             }
         }
         return best.code == 0 ? nil : best
+    }
+
+    /// The snapshots from `first` on that an open segment hasn't merged at `level` yet, as the fewest finer columns.
+    func tail(from first: Int, below level: Int) -> [OrderBookColumn] {
+        var columns: [OrderBookColumn] = []
+        var next = first
+        for finer in stride(from: level - 1, through: 0, by: -1) where count - next >= 1 << finer {
+            columns.append(column(level: finer, next >> finer))
+            next += 1 << finer
+        }
+        return columns
     }
 
     /// The cells of a column by price index at a pyramid level (tests).
@@ -307,12 +327,7 @@ final class OrderBookSegmentWriter {
         let cells = storage.cells + cellsUsed
         cells.update(repeating: 0, count: rows)
         for column in [first, second] {
-            let from = storage.cells + Int(column.offset), to = cells + Int(column.low - lo)
-            var i = 0
-            while i < Int(column.rows) {
-                if from[i] & 0x7FFF > to[i] & 0x7FFF { to[i] = from[i] }
-                i += 1
-            }
+            OrderBookPyramid.merge(storage.cells + Int(column.offset), into: cells + Int(column.low - lo), rows: Int(column.rows))
         }
         OrderBookPyramid.build(cells, low: Int(lo), rows: rows)
         target.pointee = OrderBookColumn(offset: UInt32(cellsUsed), low: lo, rows: UInt32(rows), startMs: first.startMs)

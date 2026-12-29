@@ -75,6 +75,8 @@ final class HeatmapLayer {
         var uniforms: (any MTLBuffer)?
         var times: (any MTLBuffer)?
         var timesDirty = 0
+        /// One column with its header in front.
+        var tail: (any MTLBuffer)?
     }
 
     private let device: any MTLDevice
@@ -105,8 +107,8 @@ final class HeatmapLayer {
         let (segments, scale) = history.view(from: times[visible.lowerBound], to: times[visible.upperBound - 1] + slotMs)
         guard !segments.isEmpty, let timesBuffer = uploadTimes(slot: slot) else { return }
         let stride = MemoryLayout<HeatmapDrawUniforms>.stride, header = MemoryLayout<HeatmapUniforms>.stride
-        // Each segment needs one draw, and an open one up to a draw per time level for its newest snapshots.
-        guard let uniforms = uniformsBuffer(slot: slot, length: header + (segments.count + 16) * stride) else { return }
+        // Each segment needs one draw, and the open one another for its newest snapshots.
+        guard let uniforms = uniformsBuffer(slot: slot, length: header + (segments.count + 1) * stride) else { return }
         var globals = HeatmapUniforms(
             bidColor: effects.color("heatmap", "bidColor"), askColor: effects.color("heatmap", "askColor"),
             wallColor: effects.color("heatmap", "wallColor"),
@@ -117,7 +119,6 @@ final class HeatmapLayer {
 
         let pixelsPerSlot = Double(camera.size.x) / (camera.hi - camera.lo)
         let pricePerPixel = (camera.maxPrice - camera.minPrice) / Double(max(camera.size.y, 1))
-        let capacity = (uniforms.length - header) / stride
         for segment in segments where segment.count > 0 {
             let storage = segment.storage
             let start = storage.startMs, end = start + Int64(segment.endMs)
@@ -132,25 +133,24 @@ final class HeatmapLayer {
                 candleLow: UInt32(candleLow), candleHigh: UInt32(candleHigh), referenceBucket: Int32(storage.referenceBucket),
                 referencePrice: Float(Double(storage.referenceBucket) * storage.bucketSize - camera.base),
                 bucketSize: Float(storage.bucketSize), bucketsPerPixel: Float(min(pricePerPixel / storage.bucketSize, 1e9)))
-            func add(level: Int, first: Int, count: Int, endMs: UInt32) {
-                guard count > 0, draws.count < capacity else { return }
-                draw.firstHeader = UInt32(storage.headerBase(level: level) + first)
+            func add(_ headers: any MTLBuffer, cellsOffset: Int, first: Int, count: Int, endMs: UInt32) {
+                guard count > 0 else { return }
+                draw.firstHeader = UInt32(first)
                 draw.count = UInt32(count)
                 draw.endMs = endMs
                 let offset = header + draws.count * stride
                 (uniforms.contents() + offset).copyMemory(from: &draw, byteCount: stride)
-                draws.append(Draw(headers: storage.buffer, cellsOffset: storage.cellsOffset, uniforms: uniforms, uniformsOffset: offset,
-                                  times: timesBuffer, instanceCount: count, baseInstance: Int(draw.firstHeader)))
+                draws.append(Draw(headers: headers, cellsOffset: cellsOffset, uniforms: uniforms, uniformsOffset: offset,
+                                  times: timesBuffer, instanceCount: count, baseInstance: first))
             }
             let columns = segment.columnCount(level: level)
             let covered = min(columns << level, segment.count)
-            add(level: level, first: 0, count: columns, endMs: covered < segment.count ? segment.startMs(covered) : segment.endMs)
-            // The newest snapshots of an open segment aren't merged at this level yet: draw them from the finer ones.
-            var next = covered
-            for finer in Swift.stride(from: level - 1, through: 0, by: -1) where next < segment.count && segment.count - next >= 1 << finer {
-                let after = next + (1 << finer)
-                add(level: finer, first: next >> finer, count: 1, endMs: after < segment.count ? segment.startMs(after) : segment.endMs)
-                next = after
+            add(storage.buffer, cellsOffset: storage.cellsOffset, first: storage.headerBase(level: level), count: columns,
+                endMs: covered < segment.count ? segment.startMs(covered) : segment.endMs)
+            // The newest snapshots of the open segment aren't merged at this level yet. Drawn from the finer levels they
+            // would be narrower than a pixel and could vanish between two pixel centers.
+            if covered < segment.count, let tail = mergeTail(of: segment, from: covered, level: level, slot: slot) {
+                add(tail, cellsOffset: MemoryLayout<OrderBookColumn>.stride, first: 0, count: 1, endMs: segment.endMs)
             }
             keep(storage, frame: frame)
         }
@@ -164,6 +164,7 @@ final class HeatmapLayer {
         for i in slots.indices {
             if let b = slots[i].uniforms { swapResidency(b, nil) }
             if let b = slots[i].times { swapResidency(b, nil) }
+            if let b = slots[i].tail { swapResidency(b, nil) }
             slots[i] = Slot()
         }
         return true
@@ -223,6 +224,30 @@ final class HeatmapLayer {
             }
         }
         slots[slot].timesDirty = .max
+        return buffer
+    }
+
+    /// Merges the snapshots from `first` on into one column. Nil when their books were all empty.
+    private func mergeTail(of segment: OrderBookSegment, from first: Int, level: Int, slot: Int) -> (any MTLBuffer)? {
+        let columns = segment.tail(from: first, below: level).filter { $0.rows > 0 }
+        guard let low = columns.map(\.low).min(), let end = columns.map({ $0.low + Int32($0.rows) }).max() else { return nil }
+        let rows = Int(end - low), header = MemoryLayout<OrderBookColumn>.stride
+        let length = header + OrderBookPyramid.cellBound(rows: rows) * 2
+        if (slots[slot].tail?.length ?? 0) < length {
+            guard let new = device.makeBuffer(length: length * 3 / 2, options: .storageModeShared) else { return nil }
+            new.label = "heatmap tail \(slot)"
+            swapResidency(slots[slot].tail, new)
+            slots[slot].tail = new
+        }
+        guard let buffer = slots[slot].tail else { return nil }
+        let cells = (buffer.contents() + header).assumingMemoryBound(to: UInt16.self)
+        cells.update(repeating: 0, count: rows)
+        for column in columns {
+            OrderBookPyramid.merge(segment.storage.cells + Int(column.offset), into: cells + Int(column.low - low), rows: Int(column.rows))
+        }
+        OrderBookPyramid.build(cells, low: Int(low), rows: rows)
+        buffer.contents().assumingMemoryBound(to: OrderBookColumn.self).pointee =
+            OrderBookColumn(offset: 0, low: low, rows: UInt32(rows), startMs: segment.startMs(first))
         return buffer
     }
 
