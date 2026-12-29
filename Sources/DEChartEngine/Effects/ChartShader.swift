@@ -40,6 +40,8 @@ import Foundation
 ///   Define `float4 prefilter(float4 color, ChartInput in, Params p)` to choose what gets blurred, for example
 ///   only the bright parts for a bloom. Without it the whole chart is blurred.
 ///
+/// Macros, constants and helper functions are fine in the source; function constants aren't, use a parameter instead.
+///
 /// The source is compiled and run on the GPU, so only register shaders you trust. A shader that loops for too long
 /// can stall the display.
 public struct ChartShader: Sendable, Equatable, Identifiable {
