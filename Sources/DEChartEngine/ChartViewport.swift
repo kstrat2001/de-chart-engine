@@ -14,6 +14,8 @@ public struct ChartViewport: Sendable, Equatable {
     public var rightEdge: Double?
     /// Manual vertical price range (`lowerBound < upperBound`), or `nil` for auto-fit to visible data.
     public var manualPriceRange: ClosedRange<Double>?
+    /// Shift of the right edge while following, in samples. Playback glides with it; see ChartPlayback.gliding(_:).
+    var followOffset = 0.0
 
     public init(visibleCount: Double = 120, rightEdge: Double? = nil, manualPriceRange: ClosedRange<Double>? = nil) {
         self.visibleCount = min(max(visibleCount, Self.minVisible), Self.maxVisible)
@@ -67,14 +69,14 @@ public struct ChartViewport: Sendable, Equatable {
 
     /// The visible index range `lo..<hi` for a series of `candleCount` samples.
     public func visibleRange(candleCount: Int) -> (lo: Double, hi: Double) {
-        let right = rightEdge ?? (Double(candleCount) + Self.rightPadding)
+        let right = rightEdge ?? (Double(candleCount) + Self.rightPadding + followOffset)
         return (right - visibleCount, right)
     }
 
     /// Pans by `delta` samples. Positive moves back in time (content follows a drag to the right).
     public mutating func pan(byCandles delta: Double, candleCount: Int) {
         let latest = Double(candleCount) + Self.rightPadding
-        var right = (rightEdge ?? latest) - delta
+        var right = (rightEdge ?? latest + followOffset) - delta
         right = max(right, min(visibleCount * 0.25, latest))
         rightEdge = right >= latest ? nil : right
     }

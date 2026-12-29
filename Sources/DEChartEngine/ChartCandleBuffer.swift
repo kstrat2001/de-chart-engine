@@ -1,6 +1,26 @@
 import Foundation
 import os
 
+/// How a buffer's changes should look on screen. Playback sets it; without it the renderer goes by the candle count.
+struct ChartBufferMotion: Equatable, Sendable {
+    /// The last version that must be shown at once instead of eased to (a seek or a step). 0 is none.
+    var lastJump: UInt64 = 0
+    /// Playback speed. 0 when the buffer isn't driven by playback.
+    var candlesPerSecond = 0.0
+
+    var isPlayback: Bool { candlesPerSecond > 0 }
+
+    /// The forming candle must land well before the next one opens, or fast playback draws half-grown candles.
+    func candleSmoothing(_ smoothing: Double) -> Double {
+        isPlayback ? min(smoothing, 0.5 / candlesPerSecond) : smoothing
+    }
+
+    /// The axis must be much faster than the data moves through the view, or candles leave the top and bottom.
+    func axisSmoothing(_ smoothing: Double, visibleCount: Double) -> Double {
+        isPlayback ? min(smoothing, 0.1 * visibleCount / candlesPerSecond) : smoothing
+    }
+}
+
 /// Thread-safe, versioned candle storage designed for high-frequency live ticks.
 ///
 /// Unlike passing a plain `[ChartCandle]` value across SwiftUI and Metal on every tick—which triggers
@@ -19,6 +39,7 @@ public final class ChartCandleBuffer: @unchecked Sendable {
         var version: UInt64 = 0
         var maxCandles: Int
         var edits: [Edit] = []
+        var motion = ChartBufferMotion()
     }
 
     /// Maximum number of recent version deltas retained before a lagging reader falls back to a full sync.
@@ -107,6 +128,23 @@ public final class ChartCandleBuffer: @unchecked Sendable {
             return recordEdit(&s, dirtyFrom: effectiveDirty)
         }
     }
+
+    /// `applyTail` for ChartPlayback: complete candles, then the forming one, with how the change should look.
+    func applyPlayback(from dirtyFrom: Int, complete: ArraySlice<ChartCandle>, forming: ChartCandle?, jumps: Bool,
+                       candlesPerSecond: Double) -> UInt64 {
+        state.withLock { s in
+            let start = min(max(0, dirtyFrom), s.storage.count)
+            s.storage.removeSubrange(start...)
+            s.storage.append(contentsOf: complete)
+            if let forming { s.storage.append(forming) }
+            let version = recordEdit(&s, dirtyFrom: start)
+            s.motion.candlesPerSecond = candlesPerSecond
+            if jumps { s.motion.lastJump = version }
+            return version
+        }
+    }
+
+    var motion: ChartBufferMotion { state.withLock { $0.motion } }
 
     /// Merges a single incoming candle by timestamp in place (O(1) for the common live-tick update or append).
     @discardableResult

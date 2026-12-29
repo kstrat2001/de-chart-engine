@@ -401,6 +401,9 @@ final class ChartRenderCore: @unchecked Sendable {
     private var syncedBufferID: ObjectIdentifier?
     private var syncedBufferVersion: UInt64?
     private var usingCustomLine = false
+    private var motion = ChartBufferMotion()
+    /// The synced data must be shown as it is, without easing from the frame before.
+    private var jumps = false
     private var candles: [ChartCandle] = []
     private var line: [Double] = []
     private var base: Double = 0
@@ -783,7 +786,13 @@ final class ChartRenderCore: @unchecked Sendable {
                 syncedBufferID = bufferID
                 candleStart = candles.count
             }
+            var newMotion = buffer.motion
+            // A jump that arrived after the sync belongs to the next one.
+            if newMotion.lastJump > syncedBufferVersion ?? 0 { newMotion.lastJump = motion.lastJump }
+            jumps = jumps || (newMotion.lastJump != 0 && (since == nil || newMotion.lastJump != motion.lastJump))
+            motion = newMotion
         } else {
+            motion = ChartBufferMotion()
             syncedBufferID = nil
             syncedBufferVersion = nil
             candleStart = Self.firstDifference(candles, state.candles)
@@ -984,14 +993,23 @@ final class ChartRenderCore: @unchecked Sendable {
         } else {
             lastCameraTime = nil
         }
+        if jumps {
+            jumps = false
+            priceCamera.reset()
+            for i in animator.reset() { for s in 0..<Self.framesInFlight { candleDirty[s] = min(candleDirty[s], i); lineDirty[s] = min(lineDirty[s], i) } }
+        }
         let targetRange = range
         let manualRange = state.viewport.manualPriceRange.map { (min: $0.lowerBound, max: $0.upperBound) }
         let shownRange = priceCamera.update(
             target: targetRange,
             manualRange: manualRange,
             key: .init(visibleCount: state.viewport.visibleCount, rightEdge: state.viewport.rightEdge, series: series,
-                       candles: candles.count, line: line.count),
-            dt: cameraDt, smoothing: effects.isEnabled("live") ? Double(effects.float("live", "axisSmoothing")) : 0, animate: animate)
+                       // Playback may pass many candles in a frame; that is no new data set.
+                       candles: motion.isPlayback ? 0 : candles.count, line: motion.isPlayback ? 0 : line.count),
+            dt: cameraDt,
+            smoothing: effects.isEnabled("live")
+                ? motion.axisSmoothing(Double(effects.float("live", "axisSmoothing")), visibleCount: state.viewport.visibleCount) : 0,
+            animate: animate)
         let candleRange = showCandles ? first..<max(first, min(candles.count, last)) : 0..<0
         // One extra point on each side so the line runs off the edges.
         let lineFirst = max(0, first - 1)
@@ -1013,7 +1031,7 @@ final class ChartRenderCore: @unchecked Sendable {
 
         // The forming candle eases toward its target; everything else is drawn as uploaded.
         let live = effects.isEnabled("live")
-        let smoothing = Double(effects.float("live", "smoothing"))
+        let smoothing = motion.candleSmoothing(Double(effects.float("live", "smoothing")))
         if live && animate && !candles.isEmpty {
             let now = CACurrentMediaTime()
             let dt = lastAnimationTime.map { min(max(now - $0, 0), 0.1) } ?? 0
