@@ -1,5 +1,6 @@
 import CoreGraphics
 import Foundation
+import Metal
 import Testing
 @testable import DEChartEngine
 
@@ -268,5 +269,28 @@ import Testing
         a.effects = Self.effects(on: false)
         for _ in 0..<5 { _ = try Self.draw(a) }
         #expect(a.core.heatmapIsIdle)
+    }
+
+    /// The iOS Simulator compiles the shaders as MSL 3.2 with its own macros; the heatmap must build there too.
+    @Test func heatmapShadersCompileForTheSimulatorFallback() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("../../Sources/DEChartEngine/Shaders/Chart.metal")
+        let options = MTLCompileOptions()
+        options.languageVersion = .version3_2
+        options.preprocessorMacros = ["DECHART_ALLOW_MSL3": NSNumber(value: 1), "DECHART_SIMULATOR": NSNumber(value: 1)]
+        let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: options)
+        let descriptor = MTLRenderPipelineDescriptor()
+        descriptor.vertexFunction = library.makeFunction(name: "heatmap_vertex")
+        descriptor.fragmentFunction = library.makeFunction(name: "heatmap_fragment")
+        descriptor.colorAttachments[0].pixelFormat = ChartRenderCore.pixelFormat
+        _ = try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    /// The Swift and Metal structs are laid out by hand, so their sizes are pinned.
+    @Test func uniformLayoutsMatchTheShader() {
+        #expect(MemoryLayout<HeatmapUniforms>.stride == 80)
+        #expect(MemoryLayout<HeatmapDrawUniforms>.stride == 48 && MemoryLayout<HeatmapDrawUniforms>.offset(of: \.endMs) == 16)
+        #expect(MemoryLayout<OrderBookColumn>.stride == 16)
     }
 }
