@@ -506,7 +506,16 @@ enum PlaybackSamples {
         #expect(!clock.isRunning)
     }
 
-    @Test func theDisplayClockTicksAndStops() async throws {
+    /// The display link stands still while the display sleeps, and playback with it.
+    nonisolated private static var isDisplayAwake: Bool {
+        #if os(macOS)
+        CGDisplayIsAsleep(CGMainDisplayID()) == 0
+        #else
+        true
+        #endif
+    }
+
+    @Test(.enabled("the display is asleep") { isDisplayAwake }) func theDisplayClockTicksAndStops() async throws {
         let playback = ChartPlayback(candles: PlaybackSamples.candles(1_000))
         let began = ContinuousClock.now
         playback.play()

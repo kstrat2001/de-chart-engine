@@ -202,7 +202,7 @@ struct Replay: View {
 }
 ```
 
-Space plays and pauses, the arrow keys step, and Shift with an arrow key changes the speed. `speed` is market time per real time; `candlesPerSecond` is the same as a pace. `load` keeps the pace: 4 candles per second unless you set either one. Time without candles, such as a weekend, is skipped. With `ChartView(playback:viewport:).orderBook(history)`, the heatmap, its colors and the crosshair stop at the playhead, so later books stay hidden until the playback reaches them. Filter other data by `playback.currentTime` to let it follow.
+While the controls have focus, Space plays and pauses, the arrow keys step, and Shift with an arrow key changes the speed; `chartPlaybackKeys(_:)` adds the same keys to a view of your own. `speed` is market time per real time; `candlesPerSecond` is the same as a pace. `load` keeps the pace: 4 candles per second unless you set either one. Time without candles, such as a weekend, is skipped. With `ChartView(playback:viewport:).orderBook(history)`, the heatmap, its colors and the crosshair stop at the playhead, so later books stay hidden until the playback reaches them. Filter other data by `playback.currentTime` to let it follow.
 
 ### Effects
 

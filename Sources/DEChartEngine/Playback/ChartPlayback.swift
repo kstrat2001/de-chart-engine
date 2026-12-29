@@ -264,7 +264,8 @@ public final class ChartPlayback {
 
     /// A viewport binding for `ChartView` that glides with the forming candle while it follows the latest one,
     /// instead of moving on by a whole candle at a time. A viewport the user has panned away stays where it is, unless a
-    /// seek or a loop leaves it without any candle: then the chart follows the playhead again.
+    /// seek or a loop leaves it without any candle: then the chart follows the playhead again. A price scale the user has
+    /// locked stays locked, so prices far from it are out of view until it is reset (`manualPriceRange`).
     public func gliding(_ viewport: Binding<ChartViewport>) -> Binding<ChartViewport> {
         let count = history.isEmpty ? 0 : max(position.rounded(.up), 1), offset = position - count
         return Binding {

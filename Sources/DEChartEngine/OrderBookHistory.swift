@@ -273,10 +273,11 @@ public final class OrderBookHistory: @unchecked Sendable {
     /// The largest size that rested in `prices` between two times: what one pixel of a zoomed-out heatmap shows.
     /// Nothing after `until` counts.
     func largestSize(from: Date, to: Date, prices: ClosedRange<Double>, until: Int64? = nil) -> RestingSize? {
-        let a = from.timeIntervalSince1970 * 1000, b = to.timeIntervalSince1970 * 1000
+        // To the millisecond, like the snapshots, so a snapshot's own time finds it.
+        let a = (from.timeIntervalSince1970 * 1000).rounded(), b = (to.timeIntervalSince1970 * 1000).rounded()
         guard a.isFinite, b.isFinite, abs(a) < 1e17, abs(b) < 1e17, a <= b, prices.lowerBound.isFinite, prices.upperBound.isFinite else { return nil }
         var best: (code: UInt16, bucket: Int, size: Double) = (0, 0, 1)
-        for segment in view(from: Int64(a.rounded(.down)), to: Int64(b.rounded(.down)), until: until).segments {
+        for segment in view(from: Int64(a), to: Int64(b), until: until).segments {
             let bucketSize = segment.storage.bucketSize
             guard let lo = Self.bucketIndex(prices.lowerBound, bucketSize), let hi = Self.bucketIndex(prices.upperBound, bucketSize) else { continue }
             if let found = segment.largest(from: a - Double(segment.storage.startMs), to: b - Double(segment.storage.startMs), buckets: lo...hi),

@@ -160,7 +160,8 @@ struct OrderBookSegment: @unchecked Sendable {
     func column(level: Int, _ index: Int) -> OrderBookColumn { storage.columns[storage.headerBase(level: level) + index] }
     func startMs(_ index: Int) -> UInt32 { storage.columns[index].startMs }
 
-    /// The segment as it was at `ms`, or nil before its first snapshot. Nothing in the result comes from later.
+    /// The segment as it was at `ms`, or nil before its first snapshot. No size or price in the result comes
+    /// from later; only the choice of a zoomed-out detail level still looks at the whole segment.
     func cut(at ms: Int64) -> OrderBookSegment? {
         guard count > 0, ms >= storage.startMs else { return nil }
         let t = min(ms, storage.startMs + 1 << 32) - storage.startMs

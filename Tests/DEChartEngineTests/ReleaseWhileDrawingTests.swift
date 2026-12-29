@@ -7,6 +7,8 @@ import Testing
 #if !targetEnvironment(simulator) // no Metal 4 there; the classic path's command buffers retain what they use
 /// Closing a chart releases its renderer while the last frames still run. Metal 4 command buffers retain nothing, so the
 /// renderer hands what those frames use to their event. A gate holds the GPU back, so no test depends on how fast it is.
+/// Part of the shader tests, which run one at a time, because both clear the cache of compiled shaders.
+extension ChartShaderTests {
 @MainActor @Suite(.serialized) struct ReleaseWhileDrawingTests {
     private final class Ref {
         let name: String
@@ -113,5 +115,6 @@ import Testing
             return (core, { core.configure(layer: $0) }, [])
         }
     }
+}
 }
 #endif

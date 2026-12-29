@@ -61,6 +61,17 @@ struct BookGenerator: RandomNumberGenerator {
         #expect(history.restingSize(at: bookStart.addingTimeInterval(1), price: .nan) == nil)
     }
 
+    /// A date holds a fraction that isn't exact, and feeds stamp their books between two milliseconds.
+    @Test func aBooksOwnTimeReadsThatBook() {
+        let history = OrderBookHistory(bucketSize: 1)
+        let books = (0..<2_000).map { i in makeBook(at: Double(i) * 0.4567 + 0.0009, walls: [99: Double(i + 1)]) }
+        history.append(contentsOf: books)
+        let wrong = books.enumerated().filter { i, book in
+            abs((history.restingSize(at: book.time, price: 99)?.size ?? 0) / Double(i + 1) - 1) > 0.002
+        }
+        #expect(wrong.count == 0)
+    }
+
     @Test func levelsInOneBucketAddUp() throws {
         let history = OrderBookHistory(bucketSize: 10)
         history.append(OrderBookSnapshot(time: bookStart, bids: [.init(price: 88, size: 2), .init(price: 91, size: 3), .init(price: 72, size: 1)],
