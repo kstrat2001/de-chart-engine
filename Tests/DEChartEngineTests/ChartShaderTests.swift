@@ -238,7 +238,8 @@ import Testing
         let blur = ChartShader(manifest: Self.manifest("blur"), source: "float4 effect(float4 c, ChartInput in, Params p, ChartFrame f) { return f.blurred(in.uv, 8.0); }", reads: .frame)
         let renderer = try await makeRenderer([Self.shift, blur, Self.invert])
         for (w, h) in [(320, 200), (321, 199), (1, 1), (2, 900), (3, 1), (640, 400), (320, 200)] {
-            #expect(renderer.snapshot(width: w, height: h) != nil, "\(w)x\(h)")
+            let image = try pixels(renderer, width: w, height: h)
+            #expect(try image == pixels(try await makeRenderer([Self.shift, blur, Self.invert]), width: w, height: h), "\(w)x\(h)")
         }
         let passes = try #require(renderer.core.shaderPasses)
         #expect(passes.isHoldingTextures)
@@ -246,9 +247,41 @@ import Testing
         renderer.effects.setEnabled(false, "shift")
         renderer.effects.setEnabled(false, "blur")
         _ = renderer.snapshot(width: 320, height: 200)
-        #expect(!passes.isHoldingTextures)
+        #expect(!passes.isHoldingTextures) // only the pixel effect is left
         _ = renderer.snapshot(width: 320, height: 200)
         #expect(passes.retiredCount == 0)
+        renderer.effects.setEnabled(true, "blur")
+        _ = renderer.snapshot(width: 320, height: 200)
+        #expect(passes.isHoldingTextures)
+        renderer.shaders = []
+        _ = renderer.snapshot(width: 320, height: 200)
+        #expect(!passes.isHoldingTextures) // nothing is left
+    }
+
+    /// Metal 4 command buffers retain nothing, so what a frame uses must outlive it on the GPU.
+    @Test func resourcesOutliveTheFramesThatUseThem() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let passes = try #require(ChartShaderPasses(device: device, slots: 2))
+        func texture(_ width: Int) throws -> any MTLTexture {
+            let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: 32, mipmapped: false)
+            d.usage = .renderTarget
+            return try #require(device.makeTexture(descriptor: d))
+        }
+        let input = ChartShaderInput(size: [64, 32], scale: 1, time: 0, background: [0, 0, 0, 1], price: nil)
+        weak var pipeline: (any MTLRenderPipelineState)?
+        weak var frameCopy: (any MTLTexture)?
+        try autoreleasepool {
+            let compiled = try ChartShaderCompiler.compile(Self.shift, device: device).get()
+            pipeline = compiled.effect
+            let plan = passes.plan(shaders: [compiled], version: 1, effects: .standard, input: input, output: try texture(64), slot: 0, frame: 1, completed: 0)
+            frameCopy = plan?.chartTarget
+            ChartShaderCompiler.clearCache()
+        }
+        // The shader is removed while frame 1 is still running.
+        autoreleasepool { _ = passes.plan(shaders: [], version: 2, effects: .standard, input: input, output: try! texture(64), slot: 1, frame: 2, completed: 0) }
+        #expect(pipeline != nil && frameCopy != nil)
+        autoreleasepool { _ = passes.plan(shaders: [], version: 2, effects: .standard, input: input, output: try! texture(64), slot: 0, frame: 3, completed: 1) }
+        #expect(pipeline == nil && frameCopy == nil)
     }
 
     @Test func missingAndBrokenDataIsSafe() async throws {
@@ -260,7 +293,9 @@ import Testing
             """)
         let renderer = try await makeRenderer([marker, Self.shift])
         renderer.candles = []
-        #expect(Array(Self.at(try pixels(renderer), 50, 50).prefix(3)) == [0, 0, 255]) // no price, nothing near it
+        let empty = try pixels(renderer)
+        #expect(Array(Self.at(empty, 50, 50).prefix(3)) == [0, 0, 255])
+        #expect(ChartRendererTests.count(empty) { _, g, _ in g > 0 } == 0) // no price, so nothing is near it
         let t = Date(timeIntervalSince1970: 0)
         renderer.candles = [ChartCandle(time: t, open: .nan, high: .nan, low: .nan, close: .nan)]
         #expect(Self.at(try pixels(renderer), 50, 50)[0] == 0)
@@ -437,12 +472,15 @@ import Testing
         let layer = CAMetalLayer()
         layer.drawableSize = CGSize(width: 400, height: 240)
         renderer.core.configure(layer: layer)
+        var drawn = 0
         for i in 0..<12 {
             if i == 6 { layer.drawableSize = CGSize(width: 500, height: 300) }
             if i == 9 { renderer.shaders = [] } // pipelines and textures of frames in flight must stay alive
             guard let drawable = layer.nextDrawable() else { continue }
             renderer.core.renderToDrawable(drawable, startedAt: CACurrentMediaTime(), waitEnded: CACurrentMediaTime())
+            drawn += 1
         }
+        #expect(drawn == 12)
         #expect(renderer.snapshot(width: 100, height: 100) != nil)
     }
 
@@ -588,6 +626,12 @@ import Testing
         #expect(!String(decoding: try loaded.jsonData(), as: UTF8.self).contains("effect("))
     }
 
+    @Test func findsFunctionNamesOutsideComments() {
+        let names = ChartShaderProgram.functionNames(in: "a(b) // c(1)\n/* d(2) **/ x.blurred (uv); e /* f */ (3); g h(4) i() + (j)")
+        #expect(names == ["a", "blurred", "e", "h", "i"])
+        #expect(ChartShaderProgram.functionNames(in: "/* open x(1)").isEmpty && ChartShaderProgram.functionNames(in: "f(").contains("f"))
+    }
+
     @Test func duplicateManifestsAndKeysAreSafe() {
         var second = Self.sparkle
         second.name = "Second"
@@ -610,7 +654,12 @@ import Testing
     }
 
     @Test func blendingFadesAnEffectOnlyOneSideKnows() {
-        let on = effects(), without = ChartPreset.neon.effects
+        // On by default, so it would show at full strength on the side that doesn't know it.
+        var sparkle = Self.sparkle
+        sparkle.enabledByDefault = true
+        var on = ChartPreset.neon.effects.adding([sparkle])
+        on.set(.float(0.9), "sparkle", "amount")
+        let without = ChartPreset.neon.effects
         for t: Float in [0.25, 0.75] {
             #expect(abs(ChartEffects.interpolate(without, on, t).float("sparkle", "amount") - 0.9 * t) < 1e-5)
             #expect(abs(ChartEffects.interpolate(on, without, t).float("sparkle", "amount") - 0.9 * (1 - t)) < 1e-5)

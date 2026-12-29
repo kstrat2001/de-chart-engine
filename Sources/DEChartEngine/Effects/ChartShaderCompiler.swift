@@ -44,10 +44,10 @@ struct ChartShaderProgram: Sendable, Equatable {
     static let parameterFile = "parameter"
 
     init(_ shader: ChartShader, backend: ChartShaderBackend) {
-        let code = Self.withoutComments(shader.source)
         let readsFrame = shader.input == .frame
-        usesBlur = readsFrame && Self.calls("blurred", in: code)
-        let hasPrefilter = usesBlur && Self.calls("prefilter", in: code)
+        let functions = readsFrame ? Self.functionNames(in: shader.source) : []
+        usesBlur = functions.contains("blurred")
+        let hasPrefilter = usesBlur && functions.contains("prefilter")
 
         let members = shader.manifest.parameters.map { "\(Self.metalType($0.kind)) \($0.key);" }
         let assignments = shader.manifest.parameters.enumerated().map { i, p in
@@ -91,13 +91,41 @@ struct ChartShaderProgram: Sendable, Equatable {
         }
     }
 
-    private static func calls(_ name: String, in code: String) -> Bool {
-        // Simple boundaries: by the default Unicode rules "frame.blurred" is a single word.
-        code.matches(of: #/\b(\w+)\s*\(/#.wordBoundaryKind(.simple)).contains { $0.1 == name }
-    }
-
-    static func withoutComments(_ source: String) -> String {
-        source.replacing(#/(?s)/\*.*?\*/|//[^\n]*/#, with: " ")
+    /// Names followed by "(", outside comments. A plain scan, because it runs on the main thread.
+    static func functionNames(in source: String) -> Set<String> {
+        var names: Set<String> = []
+        var word: [UInt8] = []
+        var afterWord = false
+        let bytes = Array(source.utf8)
+        var i = 0
+        while i < bytes.count {
+            let c = bytes[i], next = i + 1 < bytes.count ? bytes[i + 1] : 0
+            if c == UInt8(ascii: "/"), next == UInt8(ascii: "/") {
+                while i < bytes.count, bytes[i] != UInt8(ascii: "\n") { i += 1 }
+                afterWord = true
+                continue
+            }
+            if c == UInt8(ascii: "/"), next == UInt8(ascii: "*") {
+                i += 2
+                while i + 1 < bytes.count, !(bytes[i] == UInt8(ascii: "*") && bytes[i + 1] == UInt8(ascii: "/")) { i += 1 }
+                i += 2
+                afterWord = true
+                continue
+            }
+            switch c {
+            case UInt8(ascii: "a")...UInt8(ascii: "z"), UInt8(ascii: "A")...UInt8(ascii: "Z"), UInt8(ascii: "0")...UInt8(ascii: "9"), UInt8(ascii: "_"):
+                if afterWord { word = []; afterWord = false }
+                word.append(c)
+            case UInt8(ascii: " "), UInt8(ascii: "\t"), UInt8(ascii: "\n"), UInt8(ascii: "\r"):
+                afterWord = true
+            default:
+                if c == UInt8(ascii: "("), !word.isEmpty { names.insert(String(decoding: word, as: UTF8.self)) }
+                word = []
+                afterWord = false
+            }
+            i += 1
+        }
+        return names
     }
 
     // MARK: Metal source
