@@ -1,0 +1,254 @@
+import Foundation
+import Metal
+import simd
+
+// Must match the structs of the same name in Shaders/Chart.metal.
+
+struct HeatmapUniforms {
+    var bidColor: SIMD4<Float>
+    var askColor: SIMD4<Float>
+    var wallColor: SIMD4<Float>
+    var opacity: Float
+    var gain: Float
+    var contrast: Float
+    /// Size codes at the bottom of the intensity range, and one over its length.
+    var codeLow: Float
+    var codeScale: Float
+    /// Usual candle spacing, for candles followed by a gap and for the newest one.
+    var slotMs: Float
+    var candleCount: UInt32
+    var pad: UInt32 = 0
+}
+
+struct HeatmapDrawUniforms {
+    /// Start of the segment, in the same milliseconds as the candle times.
+    var startMs: Int64
+    /// Instance ids start here (the headers of one time level).
+    var firstHeader: UInt32
+    var count: UInt32
+    /// Where the last column of this draw ends, relative to the segment.
+    var endMs: UInt32
+    /// Candles to search for the columns' times.
+    var candleLow: UInt32
+    var candleHigh: UInt32
+    var referenceBucket: Int32
+    /// Price of the reference bucket's center relative to the chart's base price.
+    var referencePrice: Float
+    var bucketSize: Float
+    var bucketsPerPixel: Float
+    var pad: UInt32 = 0
+}
+
+/// Draws an OrderBookHistory behind the chart. Owned by ChartRenderCore and only used with its render lock held.
+///
+/// The cells already live in GPU memory and never change, so a frame only writes the uniforms and picks, per
+/// segment, the time level whose columns are about a pixel wide. The vertex shader looks up each column's place on
+/// the candle axis from the candle times and applies the camera.
+final class HeatmapLayer {
+    struct Draw {
+        var headers: any MTLBuffer
+        var cellsOffset: Int
+        var uniforms: any MTLBuffer
+        var uniformsOffset: Int
+        var times: any MTLBuffer
+        var instanceCount: Int
+        var baseInstance: Int
+    }
+
+    struct Camera {
+        var lo: Double
+        var hi: Double
+        /// Visible candles.
+        var candles: Range<Int>
+        var minPrice: Double
+        var maxPrice: Double
+        /// What the chart's GPU prices are relative to.
+        var base: Double
+        var size: SIMD2<Float>
+    }
+
+    /// Merged columns are picked to be at least this wide on average, so uneven snapshot spacing doesn't leave
+    /// columns that fall between two pixel centers.
+    static let minimumColumnWidth = 1.25
+
+    private struct Slot {
+        var uniforms: (any MTLBuffer)?
+        var times: (any MTLBuffer)?
+        var timesDirty = 0
+    }
+
+    private let device: any MTLDevice
+    private let swapResidency: ((any MTLBuffer)?, (any MTLBuffer)?) -> Void
+    private var slots = Array(repeating: Slot(), count: ChartRenderCore.framesInFlight)
+    /// Open time of each candle in milliseconds, never decreasing so it can be searched.
+    private(set) var times: [Int64] = []
+    private(set) var slotMs: Int64 = 60_000
+    /// Segments the GPU may still read, and the frame that last drew each.
+    private var resident: [ObjectIdentifier: (storage: OrderBookStorage, frame: UInt64)] = [:]
+    private(set) var draws: [Draw] = []
+
+    init(device: any MTLDevice, swapResidency: @escaping ((any MTLBuffer)?, (any MTLBuffer)?) -> Void) {
+        self.device = device
+        self.swapResidency = swapResidency
+    }
+
+    /// Writes the frame's uniforms and collects its draws. `candlesDirtyFrom` is the first candle that changed since the last call.
+    func prepare(history: OrderBookHistory, candles: [ChartCandle], candlesDirtyFrom: Int, camera: Camera,
+                 effects: ChartEffects, slot: Int, frame: UInt64) {
+        draws.removeAll(keepingCapacity: true)
+        defer { releaseUnused(frame: frame) }
+        syncTimes(candles, from: candlesDirtyFrom)
+        let opacity = effects.float("heatmap", "opacity")
+        let visible = camera.candles.clamped(to: 0..<times.count)
+        guard opacity > 0.001, !visible.isEmpty, camera.maxPrice > camera.minPrice, camera.hi > camera.lo else { return }
+
+        let (segments, scale) = history.view(from: times[visible.lowerBound], to: times[visible.upperBound - 1] + slotMs)
+        guard !segments.isEmpty, let timesBuffer = uploadTimes(slot: slot) else { return }
+        let stride = MemoryLayout<HeatmapDrawUniforms>.stride, header = MemoryLayout<HeatmapUniforms>.stride
+        // Each segment needs one draw, and an open one up to a draw per time level for its newest snapshots.
+        guard let uniforms = uniformsBuffer(slot: slot, length: header + (segments.count + 16) * stride) else { return }
+        var globals = HeatmapUniforms(
+            bidColor: effects.color("heatmap", "bidColor"), askColor: effects.color("heatmap", "askColor"),
+            wallColor: effects.color("heatmap", "wallColor"),
+            opacity: opacity, gain: effects.float("heatmap", "intensity"), contrast: effects.float("heatmap", "contrast"),
+            codeLow: scale.low, codeScale: 1 / max(scale.high - scale.low, 1),
+            slotMs: Float(slotMs), candleCount: UInt32(times.count))
+        uniforms.contents().copyMemory(from: &globals, byteCount: header)
+
+        let pixelsPerSlot = Double(camera.size.x) / (camera.hi - camera.lo)
+        let pricePerPixel = (camera.maxPrice - camera.minPrice) / Double(max(camera.size.y, 1))
+        let capacity = (uniforms.length - header) / stride
+        for segment in segments where segment.count > 0 {
+            let storage = segment.storage
+            let start = storage.startMs, end = start + Int64(segment.endMs)
+            let candleLow = max(lastCandle(at: start), 0), candleHigh = max(lastCandle(at: end), 0) + 1
+            let width = (position(end, candle: candleHigh - 1) - position(start, candle: candleLow)) * pixelsPerSlot
+            guard width > 0 else { continue } // the whole segment falls outside the candles or into a gap between them
+
+            let wanted = Self.minimumColumnWidth * Double(segment.count) / width
+            let level = min(wanted > 1 ? Int(log2(min(wanted, 1e9)).rounded(.up)) : 0, segment.levelCount - 1)
+            var draw = HeatmapDrawUniforms(
+                startMs: start, firstHeader: 0, count: 0, endMs: segment.endMs,
+                candleLow: UInt32(candleLow), candleHigh: UInt32(candleHigh), referenceBucket: Int32(storage.referenceBucket),
+                referencePrice: Float(Double(storage.referenceBucket) * storage.bucketSize - camera.base),
+                bucketSize: Float(storage.bucketSize), bucketsPerPixel: Float(min(pricePerPixel / storage.bucketSize, 1e9)))
+            func add(level: Int, first: Int, count: Int, endMs: UInt32) {
+                guard count > 0, draws.count < capacity else { return }
+                draw.firstHeader = UInt32(storage.headerBase(level: level) + first)
+                draw.count = UInt32(count)
+                draw.endMs = endMs
+                let offset = header + draws.count * stride
+                (uniforms.contents() + offset).copyMemory(from: &draw, byteCount: stride)
+                draws.append(Draw(headers: storage.buffer, cellsOffset: storage.cellsOffset, uniforms: uniforms, uniformsOffset: offset,
+                                  times: timesBuffer, instanceCount: count, baseInstance: Int(draw.firstHeader)))
+            }
+            let columns = segment.columnCount(level: level)
+            let covered = min(columns << level, segment.count)
+            add(level: level, first: 0, count: columns, endMs: covered < segment.count ? segment.startMs(covered) : segment.endMs)
+            // The newest snapshots of an open segment aren't merged at this level yet: draw them from the finer ones.
+            var next = covered
+            for finer in Swift.stride(from: level - 1, through: 0, by: -1) where next < segment.count && segment.count - next >= 1 << finer {
+                let after = next + (1 << finer)
+                add(level: finer, first: next >> finer, count: 1, endMs: after < segment.count ? segment.startMs(after) : segment.endMs)
+                next = after
+            }
+            keep(storage, frame: frame)
+        }
+    }
+
+    /// Lets go of everything the GPU has finished with. True once nothing is held, so the layer can be dropped.
+    func retire(frame: UInt64) -> Bool {
+        draws.removeAll()
+        releaseUnused(frame: frame, after: 0)
+        guard resident.isEmpty else { return false }
+        for i in slots.indices {
+            if let b = slots[i].uniforms { swapResidency(b, nil) }
+            if let b = slots[i].times { swapResidency(b, nil) }
+            slots[i] = Slot()
+        }
+        return true
+    }
+
+    // MARK: Candle axis
+
+    private func syncTimes(_ candles: [ChartCandle], from dirty: Int) {
+        let start = min(dirty, times.count, candles.count)
+        guard start < candles.count || times.count != candles.count else { return }
+        times.removeSubrange(start...)
+        var previous = times.last ?? .min
+        for candle in candles[start...] {
+            let ms = candle.time.timeIntervalSince1970 * 1000
+            if ms.isFinite, abs(ms) < 1e17 { previous = max(previous, Int64(ms.rounded())) } else if previous == .min { previous = 0 }
+            times.append(previous)
+        }
+        // Median spacing of the newest candles, so a gap doesn't count.
+        var spacings: [Int64] = []
+        for i in Swift.stride(from: times.count - 1, to: max(times.count - 34, 0), by: -1) where times[i] > times[i - 1] {
+            spacings.append(times[i] - times[i - 1])
+        }
+        if !spacings.isEmpty { slotMs = spacings.sorted()[spacings.count / 2] }
+        for i in slots.indices { slots[i].timesDirty = min(slots[i].timesDirty, start) }
+    }
+
+    /// The last candle opening at or before `ms`, or -1.
+    private func lastCandle(at ms: Int64) -> Int {
+        var lo = 0, hi = times.count
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if times[mid] <= ms { lo = mid + 1 } else { hi = mid }
+        }
+        return lo - 1
+    }
+
+    /// Where a time falls on the candle axis: candle index plus the fraction of its slot. Must match heatmapPosition in Chart.metal.
+    func position(_ ms: Int64, candle i: Int) -> Double {
+        guard times.indices.contains(i), ms > times[i] else { return Double(max(i, 0)) }
+        var length = i + 1 < times.count ? times[i + 1] - times[i] : slotMs
+        // A longer distance means missing candles: the slot covers one interval and the rest has no place on the axis.
+        if Double(length) > Double(slotMs) * 1.5 { length = slotMs }
+        return Double(i) + min(Double(ms - times[i]) / Double(max(length, 1)), 1)
+    }
+
+    // MARK: Buffers
+
+    private func uploadTimes(slot: Int) -> (any MTLBuffer)? {
+        let length = times.count * 8
+        if (slots[slot].times?.length ?? 0) < length {
+            guard let new = device.makeBuffer(length: max(length * 3 / 2, 8 << 10), options: .storageModeShared) else { return nil }
+            new.label = "candle times \(slot)"
+            swapResidency(slots[slot].times, new)
+            slots[slot].times = new
+            slots[slot].timesDirty = 0
+        }
+        guard let buffer = slots[slot].times else { return nil }
+        let from = slots[slot].timesDirty
+        if from < times.count {
+            times.withUnsafeBytes { raw in
+                (buffer.contents() + from * 8).copyMemory(from: raw.baseAddress! + from * 8, byteCount: (times.count - from) * 8)
+            }
+        }
+        slots[slot].timesDirty = .max
+        return buffer
+    }
+
+    private func uniformsBuffer(slot: Int, length: Int) -> (any MTLBuffer)? {
+        if let buffer = slots[slot].uniforms, buffer.length >= length { return buffer }
+        guard let new = device.makeBuffer(length: max(length * 2, 4 << 10), options: .storageModeShared) else { return nil }
+        new.label = "heatmap uniforms \(slot)"
+        swapResidency(slots[slot].uniforms, new)
+        slots[slot].uniforms = new
+        return new
+    }
+
+    private func keep(_ storage: OrderBookStorage, frame: UInt64) {
+        if resident.updateValue((storage, frame), forKey: ObjectIdentifier(storage)) == nil { swapResidency(nil, storage.buffer) }
+    }
+
+    /// Segments panned out of view stay resident for a moment, so panning back and forth costs nothing.
+    private func releaseUnused(frame: UInt64, after idleFrames: UInt64 = 120) {
+        for (key, entry) in resident where entry.frame + UInt64(ChartRenderCore.framesInFlight) + idleFrames <= frame {
+            swapResidency(entry.storage.buffer, nil)
+            resident[key] = nil
+        }
+    }
+}

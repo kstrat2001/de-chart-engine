@@ -57,7 +57,7 @@ public struct ChartPreset: Sendable, Equatable, Codable, Identifiable {
 extension ChartPreset {
     private static func make(_ name: String, series: ChartSeries?, glowOn: Bool = true, gridOn: Bool = true, _ values: [String: [String: EffectValue]]) -> ChartPreset {
         let states = EffectLibrary.builtIn.map { manifest in
-            EffectState(id: manifest.id, enabled: manifest.id == "glow" ? glowOn : manifest.id == "grid" ? gridOn : true, values: values[manifest.id] ?? [:])
+            EffectState(id: manifest.id, enabled: manifest.id == "glow" ? glowOn : manifest.id == "grid" ? gridOn : manifest.enabledByDefault, values: values[manifest.id] ?? [:])
         }
         return ChartPreset(name: name, series: series, effects: ChartEffects(states: states))
     }

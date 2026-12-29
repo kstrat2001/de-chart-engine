@@ -90,7 +90,7 @@ public enum EffectLibrary {
                    help: "Opacity of the dashed crosshair lines."),
         ])
 
-    public static let builtIn: [EffectManifest] = [line, glow, grid, live, volume, crosshair]
+    public static let builtIn: [EffectManifest] = [line, glow, grid, live, volume, crosshair, heatmap]
 
     public static func manifest(_ id: String) -> EffectManifest? {
         builtIn.first { $0.id == id }
@@ -179,7 +179,8 @@ public struct ChartEffects: Sendable, Equatable, Codable {
                 var blended: EffectValue = t < 0.5 ? va : vb
                 switch (va, vb) {
                 case (.float(var x), .float(var y)):
-                    if manifest.toggleable && parameter.key == manifest.strengthKey {
+                    // Off on both sides stays as it is, or a blend would leave the strength at zero for good.
+                    if manifest.toggleable && parameter.key == manifest.strengthKey && (aOn || bOn) {
                         if !aOn { x = 0 }
                         if !bOn { y = 0 }
                     }

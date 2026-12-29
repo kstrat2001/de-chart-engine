@@ -69,6 +69,7 @@ enum ShaderLibrary {
         "line_vertex", "line_fragment",
         "composite_vertex", "composite_fragment",
         "grid_vertex", "grid_fragment",
+        "heatmap_vertex", "heatmap_fragment",
     ]
 
     /// Platform-specific precompiled metallib stem searched first in the bundle.

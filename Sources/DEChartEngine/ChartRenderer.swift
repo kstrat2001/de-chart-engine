@@ -51,6 +51,8 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public var effects: ChartEffects = .standard { didSet { core.update { $0.effects = effects } } }
     public var viewport = ChartViewport() { didSet { core.update { $0.viewport = viewport } } }
     public var style = ChartStyle() { didSet { core.update { $0.style = style } } }
+    /// Order book history for the "heatmap" effect. Shared by reference: snapshots appended to it show up on the next frame.
+    public var orderBook: OrderBookHistory? { didSet { core.update { $0.orderBook = orderBook } } }
     /// Receives the last price's position for a SwiftUI label (see ChartLiveState).
     public var liveState: ChartLiveState? { didSet { core.update { $0.liveState = liveState } } }
     /// Called once on the main actor immediately after the first real chart frame commits/presents on the GPU.
@@ -184,6 +186,7 @@ struct RenderInputs: Sendable {
     var style = ChartStyle()
     var dataVersion = 0
     var liveState: ChartLiveState?
+    var orderBook: OrderBookHistory?
     var onFirstFramePresented: (@MainActor @Sendable () -> Void)?
     var didReportFirstFrame = false
     var scale: Float = 2
@@ -350,6 +353,7 @@ final class ChartRenderCore: @unchecked Sendable {
         var line: any MTLRenderPipelineState
         var composite: any MTLRenderPipelineState
         var grid: any MTLRenderPipelineState
+        var heatmap: any MTLRenderPipelineState
     }
 
     private enum Blend { case off, over, max }
@@ -408,6 +412,10 @@ final class ChartRenderCore: @unchecked Sendable {
     private var lineRanges = RangeIndex()
     private var volumeRanges = RangeIndex()
     private var grid: (key: GridKey, lines: [GridLineInstance])?
+    /// Exists only while the heatmap effect is on and has a history.
+    private var heatmap: HeatmapLayer?
+    /// First candle whose time the heatmap layer hasn't seen.
+    private var heatmapDirty = 0
 
     init(
         useInMemoryShaderCache: Bool = true,
@@ -478,7 +486,7 @@ final class ChartRenderCore: @unchecked Sendable {
             guard allocators.count == Self.framesInFlight else { throw RendererError.setup("command allocators") }
 
             let tableDescriptor = MTL4ArgumentTableDescriptor()
-            tableDescriptor.maxBufferBindCount = 6
+            tableDescriptor.maxBufferBindCount = 13 // 0...5 chart, 8...12 heatmap
             argumentTable = try device.makeArgumentTable(descriptor: tableDescriptor)
 
             let residencySet = try device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
@@ -589,7 +597,8 @@ final class ChartRenderCore: @unchecked Sendable {
             fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
             line: try make("line", "line_vertex", "line_fragment", .off, .max),
             composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
-            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off),
+            heatmap: try make("heatmap", "heatmap_vertex", "heatmap_fragment", .over, .off))
         if shouldSerialize, let binaryArchive, let archiveURL {
             let dir = archiveURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -681,7 +690,8 @@ final class ChartRenderCore: @unchecked Sendable {
             fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
             line: try make("line", "line_vertex", "line_fragment", .off, .max),
             composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
-            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off),
+            heatmap: try make("heatmap", "heatmap_vertex", "heatmap_fragment", .over, .off))
         if let serializer, let archiveURL {
             let dir = archiveURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -789,6 +799,8 @@ final class ChartRenderCore: @unchecked Sendable {
             candleStart = Self.firstDifference(candles, state.candles)
             candles = state.candles
         }
+
+        heatmapDirty = min(heatmapDirty, candleStart)
 
         let lineStart: Int
         if let customLine = state.lineValues {
@@ -1145,11 +1157,32 @@ final class ChartRenderCore: @unchecked Sendable {
         labelState.axisMax = shownRange.max
         state.liveState?.set(labelState)
 
+        prepareHeatmap(state, slot: slot, camera: .init(lo: lo, hi: hi, candles: visibleCandleRange, minPrice: shownRange.min,
+                                                        maxPrice: shownRange.max, base: base, size: viewportSize))
+
         return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line, volumeBuffer: data.volume,
                      candleRange: candleRange, lineRange: lineRange, volumeRange: volumeRange,
                      gridCount: slotGridCount[slot], gridOffset: gridOffset, hasPriceLine: hasPriceLine,
                      drawFill: lineUniforms.fillTopAlpha > 0.001)
     }
+
+    /// Creates the heatmap layer when the effect is on, and drops it once the GPU is done after it was switched off.
+    private func prepareHeatmap(_ state: RenderInputs, slot: Int, camera: HeatmapLayer.Camera) {
+        guard let history = state.orderBook, state.effects.isEnabled("heatmap"), let device else {
+            if let layer = heatmap, layer.retire(frame: frameNumber) { heatmap = nil }
+            return
+        }
+        if heatmap == nil {
+            heatmap = HeatmapLayer(device: device) { [unowned self] in swapResidency(old: $0, new: $1) }
+            heatmapDirty = 0
+        }
+        heatmap?.prepare(history: history, candles: candles, candlesDirtyFrom: heatmapDirty, camera: camera,
+                         effects: state.effects, slot: slot, frame: frameNumber)
+        heatmapDirty = Int.max
+    }
+
+    /// Whether the renderer holds no heatmap memory (tests).
+    var heatmapIsIdle: Bool { heatmap == nil }
 
     /// Records the frame's draws through API-neutral closures, shared by the Metal 4 and simulator paths.
     /// draw takes (primitive, vertexStart, vertexCount, instanceCount, baseInstance).
@@ -1271,6 +1304,17 @@ final class ChartRenderCore: @unchecked Sendable {
                 encoder.setVertexBuffer(frame.volumeBuffer, offset: 0, index: 5)
                 encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
             }
+            for d in frame == nil ? [] : heatmap?.draws ?? [] {
+                encoder.setRenderPipelineState(pipelines.heatmap)
+                encoder.setVertexBuffer(d.uniforms, offset: 0, index: 8)
+                encoder.setVertexBuffer(d.uniforms, offset: d.uniformsOffset, index: 9)
+                encoder.setVertexBuffer(d.headers, offset: 0, index: 11)
+                encoder.setVertexBuffer(d.times, offset: 0, index: 12)
+                encoder.setFragmentBuffer(d.uniforms, offset: 0, index: 8)
+                encoder.setFragmentBuffer(d.uniforms, offset: d.uniformsOffset, index: 9)
+                encoder.setFragmentBuffer(d.headers, offset: d.cellsOffset, index: 10)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: d.instanceCount, baseInstance: d.baseInstance)
+            }
             encodeDraws(frame, pipelines: pipelines, drawsLineLayer: false,
                         setPipeline: { encoder.setRenderPipelineState($0) },
                         draw: { encoder.drawPrimitives(type: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
@@ -1314,6 +1358,15 @@ final class ChartRenderCore: @unchecked Sendable {
                 argumentTable.setAddress(address + UInt64(frame.gridOffset), index: 4)
                 argumentTable.setAddress(frame.volumeBuffer?.gpuAddress ?? address, index: 5)
                 encoder.setArgumentTable(argumentTable, stages: [.vertex, .fragment])
+            }
+            for d in frame == nil ? [] : heatmap?.draws ?? [] {
+                encoder.setRenderPipelineState(pipelines.heatmap)
+                argumentTable.setAddress(d.uniforms.gpuAddress, index: 8)
+                argumentTable.setAddress(d.uniforms.gpuAddress + UInt64(d.uniformsOffset), index: 9)
+                argumentTable.setAddress(d.headers.gpuAddress + UInt64(d.cellsOffset), index: 10)
+                argumentTable.setAddress(d.headers.gpuAddress, index: 11)
+                argumentTable.setAddress(d.times.gpuAddress, index: 12)
+                encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: d.instanceCount, baseInstance: d.baseInstance)
             }
             encodeDraws(frame, pipelines: pipelines,
                         setPipeline: { encoder.setRenderPipelineState($0) },
