@@ -331,6 +331,12 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
         }
     }
 
+    deinit {
+        #if !targetEnvironment(simulator)
+        frameEvent?.keepAlive([queue, residencySet, pipelines, layerTexture, commandBuffer, allocators], until: frameNumber)
+        #endif
+    }
+
     var isReady: Bool { pipelines != nil }
 
     func update(_ body: (inout DepthInputs) -> Void) {

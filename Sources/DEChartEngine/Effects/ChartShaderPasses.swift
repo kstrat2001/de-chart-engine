@@ -69,6 +69,7 @@ final class ChartShaderPasses {
     }
 
     static let softFormat = MTLPixelFormat.rgba16Float
+    private static let noLight = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
     private static let halveGroup = MTLSize(width: 8, height: 8, depth: 1)
     /// Constant buffer offsets are aligned for every GPU family, the simulator's included.
     private static let offsetAlignment = 256
@@ -265,7 +266,9 @@ final class ChartShaderPasses {
             if let first = plan.passes[i].first, let blur = first.compiled.blur, let soft = plan.soft {
                 let pass = MTL4RenderPassDescriptor()
                 pass.colorAttachments[0].texture = soft.levels[0]
-                pass.colorAttachments[0].loadAction = .dontCare
+                // Pixels a prefilter discards add no light.
+                pass.colorAttachments[0].loadAction = first.compiled.program.discards ? .clear : .dontCare
+                pass.colorAttachments[0].clearColor = Self.noLight
                 pass.colorAttachments[0].storeAction = .store
                 if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) {
                     encoder.setViewport(Self.viewport(soft.levels[0]))
@@ -320,6 +323,11 @@ final class ChartShaderPasses {
                 argumentTable.setTexture((plan.soft?.texture ?? source).gpuResourceID, index: 1)
             }
             encoder.setArgumentTable(argumentTable, stages: .fragment)
+            // The pass starts empty, so what the effect discards must be there first.
+            if let copy = step.compiled.copy {
+                encoder.setRenderPipelineState(copy)
+                encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
+            }
             encoder.setRenderPipelineState(step.compiled.effect)
             encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
         }
@@ -344,23 +352,26 @@ final class ChartShaderPasses {
             let source = plan.targets[i - 1]
             let target = i < plan.targets.count ? plan.targets[i] : plan.output
 
-            func encode(to target: any MTLTexture, soft: any MTLTexture, pipeline: any MTLRenderPipelineState) {
+            func encode(to target: any MTLTexture, soft: any MTLTexture, pipelines: [any MTLRenderPipelineState], load: MTLLoadAction = .dontCare) {
                 let pass = MTLRenderPassDescriptor()
                 pass.colorAttachments[0].texture = target
-                pass.colorAttachments[0].loadAction = .dontCare
+                pass.colorAttachments[0].loadAction = load
+                pass.colorAttachments[0].clearColor = Self.noLight
                 pass.colorAttachments[0].storeAction = .store
                 guard let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: pass) else { return }
                 encoder.setFragmentBuffer(plan.buffer, offset: 0, index: 0)
                 encoder.setFragmentBuffer(plan.buffer, offset: step.parametersOffset, index: 1)
                 encoder.setFragmentTexture(source, index: 0)
                 encoder.setFragmentTexture(soft, index: 1)
-                encoder.setRenderPipelineState(pipeline)
-                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                for pipeline in pipelines {
+                    encoder.setRenderPipelineState(pipeline)
+                    encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+                }
                 encoder.endEncoding()
             }
 
             if let blur = step.compiled.blur, let soft = plan.soft {
-                encode(to: soft.levels[0], soft: source, pipeline: blur.prefilter)
+                encode(to: soft.levels[0], soft: source, pipelines: [blur.prefilter], load: step.compiled.program.discards ? .clear : .dontCare)
                 if soft.levels.count > 1, let encoder = commandBuffer.makeComputeCommandEncoder() {
                     encoder.setComputePipelineState(blur.halve)
                     for level in soft.levels.indices.dropFirst() {
@@ -371,7 +382,7 @@ final class ChartShaderPasses {
                     encoder.endEncoding()
                 }
             }
-            encode(to: target, soft: plan.soft?.texture ?? source, pipeline: step.compiled.effect)
+            encode(to: target, soft: plan.soft?.texture ?? source, pipelines: [step.compiled.copy, step.compiled.effect].compactMap(\.self))
         }
     }
     #endif

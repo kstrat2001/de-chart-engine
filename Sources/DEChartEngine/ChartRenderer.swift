@@ -442,6 +442,13 @@ final class ChartRenderCore: @unchecked Sendable {
         )
     }
 
+    deinit {
+        #if !targetEnvironment(simulator)
+        // The residency set holds the buffers and textures.
+        frameEvent?.keepAlive([queue, residencySet, pipelines, shaderPasses, layerTexture, commandBuffer, allocators], until: frameNumber)
+        #endif
+    }
+
     var isReady: Bool { pipelines != nil }
 
     func update(_ body: (inout RenderInputs) -> Void) {

@@ -25,6 +25,8 @@ struct CompiledChartShader: @unchecked Sendable {
     var effect: any MTLRenderPipelineState
     /// Only for effects that blur.
     var blur: ChartShaderBlur?
+    /// Only for effects that discard pixels in a pass of their own: draws the picture they leave there.
+    var copy: (any MTLRenderPipelineState)?
 }
 
 /// Pipelines that fill the soft copy of the chart: its first level, then each level from the one before.
@@ -38,6 +40,10 @@ struct ChartShaderProgram: Sendable, Equatable {
     var source: String
     /// The function calls `frame.blurred`, so it needs the soft copy of the chart.
     var usesBlur: Bool
+    /// The source mentions `discard_fragment`, so its passes can't count on every pixel being written.
+    var discards: Bool
+    /// The effect discards pixels in a pass of its own, which starts empty.
+    var needsCopy: Bool
 
     // Names given to the compiler with #line, so its messages say which part they are about.
     static let userFile = "effect"
@@ -48,6 +54,8 @@ struct ChartShaderProgram: Sendable, Equatable {
         let functions = readsFrame ? Self.functionNames(in: shader.source) : []
         usesBlur = functions.contains("blurred")
         let hasPrefilter = usesBlur && functions.contains("prefilter")
+        discards = shader.source.contains("discard_fragment")
+        needsCopy = discards && (readsFrame || backend == .texture)
 
         let members = shader.manifest.parameters.map { "\(Self.metalType($0.kind)) \($0.key);" }
         let assignments = shader.manifest.parameters.enumerated().map { i, p in
@@ -61,14 +69,17 @@ struct ChartShaderProgram: Sendable, Equatable {
         if readsFrame { parts.append(Self.frameDeclarations(blur: usesBlur)) }
         // One parameter per line, so a compiler message about line n is about parameter n.
         parts += ["struct Params {", "#line 1 \"\(Self.parameterFile)\""] + members + ["};"]
-        parts += ["#line 1 \"\(Self.userFile)\"", shader.source, "", "#line 1 \"engine\"", Self.entryDeclarations]
-        parts += ["static inline Params dechart_params(constant float4 *v) {", "    Params p;"] + assignments + ["    return p;", "}"]
+        parts += ["#line 1 \"\(Self.userFile)\"", shader.source, "", "#line 1 \"engine\""]
+        // The source's macros end here, or they could rename or rewrite the engine's functions.
+        parts += [Self.undefineEngineWords] + shader.manifest.parameters.map { "#undef \($0.key)" }
+        parts += [Self.entryDeclarations, Self.parametersEntry(assignments)]
         switch (shader.input, backend) {
         case (.pixel, .tile): parts.append(Self.tileEntry)
         case (.pixel, .texture): parts.append(Self.textureEntry)
         case (.frame, _): parts.append(Self.frameEntry(blur: usesBlur))
         }
         if usesBlur { parts.append(Self.prefilterEntry(call: hasPrefilter)) }
+        if needsCopy { parts.append(Self.copyEntry) }
         source = parts.joined(separator: "\n") + "\n"
     }
 
@@ -209,6 +220,18 @@ struct ChartShaderProgram: Sendable, Equatable {
         }
         """
 
+    private static func parametersEntry(_ assignments: [String]) -> String {
+        (["static inline Params dechart_params(constant float4 *v) {", "    Params p;"] + assignments + ["    return p;", "}"]).joined(separator: "\n")
+    }
+
+    /// `#undef` for every word of the engine's part that follows the source.
+    private static let undefineEngineWords: String = {
+        let engine = [entryDeclarations, parametersEntry(["p.x = v[0].x;"]), tileEntry, textureEntry, frameEntry(blur: true),
+                      prefilterEntry(call: true), copyEntry].joined(separator: "\n")
+        let words = Set(engine.split { !($0.isLetter || $0.isNumber || $0 == "_") }.filter { !$0.first!.isNumber })
+        return words.sorted().map { "#undef \($0)" }.joined(separator: "\n")
+    }()
+
     private static let tileEntry = """
         fragment float4 dechart_effect(DEChartVertexOut in [[stage_in]], float4 color [[color(0)]],
                                        constant float4 *u [[buffer(0)]], constant float4 *v [[buffer(1)]]) {
@@ -233,6 +256,13 @@ struct ChartShaderProgram: Sendable, Equatable {
         }
         """
     }
+
+    /// Draws the chart as it is, under an effect that leaves some of its pixels alone.
+    private static let copyEntry = """
+        fragment float4 dechart_copy(DEChartVertexOut in [[stage_in]], texture2d<float> chart [[texture(0)]]) {
+            return chart.read(uint2(in.position.xy));
+        }
+        """
 
     /// Fills the half-size soft copy. The prefilter runs on each of the four source pixels before they are averaged,
     /// so thin bright lines pass a threshold at full strength.
@@ -277,6 +307,7 @@ enum ChartShaderCompiler {
     private struct Entry: @unchecked Sendable {
         var effect: any MTLRenderPipelineState
         var blur: ChartShaderBlur?
+        var copy: (any MTLRenderPipelineState)?
         var lastUse: UInt64
     }
     private struct Cache: Sendable {
@@ -300,7 +331,7 @@ enum ChartShaderCompiler {
             cache.entries[key]?.lastUse = cache.clock
             return cache.entries[key]
         }
-        return entry.map { CompiledChartShader(shader: shader, program: program, effect: $0.effect, blur: $0.blur) }
+        return entry.map { CompiledChartShader(shader: shader, program: program, effect: $0.effect, blur: $0.blur, copy: $0.copy) }
     }
 
     /// Compiles off the calling thread. `isCurrent` is checked first, so superseded edits are skipped (`completion` isn't called).
@@ -317,6 +348,11 @@ enum ChartShaderCompiler {
         let program = ChartShaderProgram(shader, backend: backend)
         func failure(_ diagnostics: [ChartShaderError.Diagnostic]) -> Result<CompiledChartShader, ChartShaderError> {
             .failure(ChartShaderError(effectID: shader.id, effectName: shader.manifest.name, reason: .compileFailed, diagnostics: diagnostics))
+        }
+        // Metal reads the source up to the first NUL and would compile half of it.
+        if let nul = shader.source.utf8.firstIndex(of: 0) {
+            let line = shader.source.utf8[..<nul].count { $0 == UInt8(ascii: "\n") } + 1
+            return failure([.init(line: line, message: "the source contains a NUL character")])
         }
         let options = MTLCompileOptions()
         options.languageVersion = backend == .tile ? .version4_0 : .version3_2
@@ -335,8 +371,10 @@ enum ChartShaderCompiler {
                 prefilter: try pipeline("dechart_prefilter", label: shader.id + " prefilter", formats: [ChartShaderPasses.softFormat],
                                         library: library, device: device, backend: backend),
                 halve: try halvePipeline(library: library, device: device, backend: backend)) : nil
+            let copy = program.needsCopy
+                ? try pipeline("dechart_copy", label: shader.id + " copy", formats: formats, library: library, device: device, backend: backend) : nil
             let key = Key(device: device.registryID, backend: backend, source: program.source)
-            let entry = Entry(effect: effect, blur: blur, lastUse: 0)
+            let entry = Entry(effect: effect, blur: blur, copy: copy, lastUse: 0)
             cache.withLock { cache in
                 cache.clock += 1
                 cache.entries[key] = entry
@@ -345,21 +383,45 @@ enum ChartShaderCompiler {
                     cache.entries[oldest] = nil
                 }
             }
-            return .success(CompiledChartShader(shader: shader, program: program, effect: effect, blur: blur))
+            return .success(CompiledChartShader(shader: shader, program: program, effect: effect, blur: blur, copy: copy))
         } catch {
             return failure([.init(message: error.localizedDescription)])
         }
     }
 
+    /// Why a function of a compiled source can't go into a pipeline.
+    enum EntryPointError: LocalizedError {
+        case missing(String)
+        case functionConstants([String])
+
+        var errorDescription: String? {
+            switch self {
+            case .missing(let name): "the source hides the engine's function \(name)"
+            case .functionConstants(let names):
+                "function constants aren't supported (\(names.joined(separator: ", "))); use a parameter of the manifest or a plain constant"
+            }
+        }
+    }
+
+    /// The function `name`, checked. A pipeline descriptor with a missing or unspecialized function aborts the app instead of throwing.
+    static func entryPoint(_ name: String, _ type: MTLFunctionType, in library: any MTLLibrary) throws -> any MTLFunction {
+        guard let function = library.makeFunction(name: name), function.functionType == type else { throw EntryPointError.missing(name) }
+        let constants = function.functionConstantsDictionary
+        guard constants.isEmpty else { throw EntryPointError.functionConstants(constants.keys.sorted()) }
+        return function
+    }
+
     /// The first format is written; a second one is the line layer, which effects leave alone.
     private static func pipeline(_ fragment: String, label: String, formats: [MTLPixelFormat], library: any MTLLibrary,
                                  device: any MTLDevice, backend: ChartShaderBackend) throws -> any MTLRenderPipelineState {
+        let vertexFunction = try entryPoint("dechart_vertex", .vertex, in: library)
+        let fragmentFunction = try entryPoint(fragment, .fragment, in: library)
         switch backend {
         case .texture:
             let d = MTLRenderPipelineDescriptor()
             d.label = label
-            d.vertexFunction = library.makeFunction(name: "dechart_vertex")
-            d.fragmentFunction = library.makeFunction(name: fragment)
+            d.vertexFunction = vertexFunction
+            d.fragmentFunction = fragmentFunction
             for (i, format) in formats.enumerated() { d.colorAttachments[i].pixelFormat = format }
             return try device.makeRenderPipelineState(descriptor: d)
         case .tile:
@@ -374,8 +436,8 @@ enum ChartShaderCompiler {
             }
             let d = MTL4RenderPipelineDescriptor()
             d.label = label
-            d.vertexFunctionDescriptor = function("dechart_vertex")
-            d.fragmentFunctionDescriptor = function(fragment)
+            d.vertexFunctionDescriptor = function(vertexFunction.name)
+            d.fragmentFunctionDescriptor = function(fragmentFunction.name)
             for (i, format) in formats.enumerated() {
                 d.colorAttachments[i].pixelFormat = format
                 if i > 0 { d.colorAttachments[i].writeMask = [] }
@@ -386,17 +448,17 @@ enum ChartShaderCompiler {
     }
 
     private static func halvePipeline(library: any MTLLibrary, device: any MTLDevice, backend: ChartShaderBackend) throws -> any MTLComputePipelineState {
+        let halve = try entryPoint("dechart_halve", .kernel, in: library)
         switch backend {
         case .texture:
-            guard let function = library.makeFunction(name: "dechart_halve") else { throw RendererError.setup("dechart_halve") }
-            return try device.makeComputePipelineState(function: function)
+            return try device.makeComputePipelineState(function: halve)
         case .tile:
             #if targetEnvironment(simulator)
             throw RendererError.setup("Metal 4 isn't available in the simulator")
             #else
             let function = MTL4LibraryFunctionDescriptor()
             function.library = library
-            function.name = "dechart_halve"
+            function.name = halve.name
             let d = MTL4ComputePipelineDescriptor()
             d.computeFunctionDescriptor = function
             return try device.makeCompiler(descriptor: MTL4CompilerDescriptor()).makeComputePipelineState(descriptor: d)
