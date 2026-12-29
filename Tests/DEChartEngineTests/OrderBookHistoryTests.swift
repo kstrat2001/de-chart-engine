@@ -141,6 +141,21 @@ struct SeededGenerator: RandomNumberGenerator {
         #expect(history.timeRange?.upperBound == bookStart.addingTimeInterval(39_999))
     }
 
+    /// Sizes that were dropped must not go on dimming the ones still held.
+    @Test func droppedSnapshotsNoLongerSetTheIntensityScale() {
+        let history = OrderBookHistory(bucketSize: 1, memoryBudget: 1 << 20)
+        func fill(_ range: Range<Int>, size: Double) {
+            for i in range {
+                history.append(OrderBookSnapshot(time: bookStart.addingTimeInterval(Double(i)), bids: (1...20).map { OrderBookLevel(price: 100 - Double($0), size: size) }, asks: []))
+            }
+        }
+        fill(0..<3_000, size: 5_000)
+        #expect(history.view(from: 0, to: .max / 2).scale.high > Float(OrderBookHistory.encode(4_000, side: .bid)))
+        fill(3_000..<40_000, size: 1)
+        #expect(history.restingSize(at: bookStart, price: 95) == nil)
+        #expect(history.view(from: 0, to: .max / 2).scale.high < Float(OrderBookHistory.encode(1.5, side: .bid)))
+    }
+
     /// Frequent short bursts must not each keep a full-size buffer, or the budget would hold minutes instead of hours.
     @Test func shortRunsAreCompacted() {
         let history = OrderBookHistory(bucketSize: 1)
