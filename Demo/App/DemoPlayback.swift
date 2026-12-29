@@ -94,11 +94,13 @@ private struct PlayedChart: View {
     let playback: ChartPlayback
     let model: ChartModel
     @Bindable var look: LookModel
+    @State private var book = PlaybackBook()
 
     var body: some View {
         ChartView(playback: playback, viewport: $look.viewport, series: look.series, effects: look.effects, style: look.style,
                   title: "\(model.symbol.displayName) · \(model.interval.rawValue)")
             .demoShaders(look)
+            .playedBook(book, model: model, look: look)
     }
 }
 

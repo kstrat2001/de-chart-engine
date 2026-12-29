@@ -148,6 +148,25 @@ public struct ReplaySource: MarketDataSource {
         return book(symbol, candlesFrom: history(of: candles, interval: interval), stride: max(Int(interval.seconds / Self.spacing(of: candles)), 1))
     }
 
+    /// The books of the whole recording without pacing, made as they are read. With more than `limit`, only every nth,
+    /// so they still cover all of it.
+    public func recordedBooks(_ symbol: MarketSymbol, limit: Int = .max) -> AnySequence<BookUpdate> {
+        let recording = recordings[symbol] ?? Recording()
+        let isSynthetic = recording.books.isEmpty && booksPerCandle > 0
+        let count = isSynthetic ? recording.candles.count * booksPerCandle : recording.books.count
+        let stride = max(1, Int((Double(count) / Double(max(limit, 1))).rounded(.up)))
+        guard isSynthetic else { return AnySequence(recording.books.indices.lazy.filter { $0 % stride == 0 }.map { recording.books[$0] }) }
+        let books = SyntheticBooks(candles: recording.candles, booksPerCandle: booksPerCandle, ticksPerCandle: max(ticksPerCandle, booksPerCandle))
+        return AnySequence {
+            var iterator = books.makeIterator(), skipped = 0
+            return AnyIterator {
+                for _ in 0..<skipped { _ = iterator.next(withLevels: false) }
+                skipped = stride - 1
+                return iterator.next(withLevels: true)
+            }
+        }
+    }
+
     private func book(_ symbol: MarketSymbol, candlesFrom history: Int, stride: Int = 1) -> AsyncThrowingStream<BookUpdate, Error> {
         let recording = recordings[symbol] ?? Recording()
         guard recording.books.isEmpty, booksPerCandle > 0 else {
