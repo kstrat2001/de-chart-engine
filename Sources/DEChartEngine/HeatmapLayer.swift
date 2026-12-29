@@ -36,7 +36,8 @@ struct HeatmapDrawUniforms {
     var referencePrice: Float
     var bucketSize: Float
     var bucketsPerPixel: Float
-    var pad: UInt32 = 0
+    /// Time level of the columns: how many powers of two of snapshots each one covers.
+    var level: UInt32 = 0
 }
 
 /// Draws an OrderBookHistory behind the chart. Owned by ChartRenderCore and only used with its render lock held.
@@ -46,6 +47,7 @@ struct HeatmapDrawUniforms {
 /// the candle axis from the candle times and applies the camera.
 final class HeatmapLayer {
     struct Draw {
+        var pipeline: any MTLRenderPipelineState
         var headers: any MTLBuffer
         var cellsOffset: Int
         var uniforms: any MTLBuffer
@@ -88,6 +90,15 @@ final class HeatmapLayer {
     /// Segments the GPU may still read, and the frame that last drew each.
     private var resident: [ObjectIdentifier: (storage: OrderBookStorage, frame: UInt64)] = [:]
     private(set) var draws: [Draw] = []
+    private var playedScale = OrderBookScaleCursor()
+
+    #if targetEnvironment(simulator)
+    /// Offsets of constant buffers must be multiples of this there.
+    private static let uniformAlignment = 256
+    #else
+    private static let uniformAlignment = 16
+    #endif
+    static func aligned(_ size: Int, to alignment: Int = uniformAlignment) -> Int { (size + alignment - 1) / alignment * alignment }
 
     init(device: any MTLDevice, swapResidency: @escaping ((any MTLBuffer)?, (any MTLBuffer)?) -> Void) {
         self.device = device
@@ -95,18 +106,21 @@ final class HeatmapLayer {
     }
 
     /// Writes the frame's uniforms and collects its draws. `candlesDirtyFrom` is the first candle that changed since the last call.
+    /// Nothing recorded after the playhead of `motion` is drawn, or shows in the colors.
     func prepare(history: OrderBookHistory, candles: [ChartCandle], candlesDirtyFrom: Int, camera: Camera,
-                 effects: ChartEffects, slot: Int, frame: UInt64) {
+                 motion: ChartBufferMotion, pipeline: any MTLRenderPipelineState, effects: ChartEffects, slot: Int, frame: UInt64) {
         draws.removeAll(keepingCapacity: true)
         defer { releaseUnused(frame: frame) }
-        syncTimes(candles, from: candlesDirtyFrom)
+        syncTimes(candles, from: candlesDirtyFrom, interval: motion.interval)
         let opacity = effects.float("heatmap", "opacity")
         let visible = camera.candles.clamped(to: 0..<times.count)
         guard opacity > 0.001, !visible.isEmpty, camera.maxPrice > camera.minPrice, camera.hi > camera.lo else { return }
 
-        let (segments, scale) = history.view(from: times[visible.lowerBound], to: times[visible.upperBound - 1] + slotMs)
+        let until = motion.limitMs
+        var (segments, scale) = history.view(from: times[visible.lowerBound], to: times[visible.upperBound - 1] + slotMs, until: until)
         guard !segments.isEmpty, let timesBuffer = uploadTimes(slot: slot) else { return }
-        let stride = MemoryLayout<HeatmapDrawUniforms>.stride, header = MemoryLayout<HeatmapUniforms>.stride
+        if let until { scale = playedScale.scale(of: history, until: until) }
+        let stride = Self.aligned(MemoryLayout<HeatmapDrawUniforms>.stride), header = Self.aligned(MemoryLayout<HeatmapUniforms>.stride)
         // Each segment needs one draw, and the open one another for its newest snapshots.
         guard let uniforms = uniformsBuffer(slot: slot, length: header + (segments.count + 1) * stride) else { return }
         var globals = HeatmapUniforms(
@@ -115,19 +129,25 @@ final class HeatmapLayer {
             opacity: opacity, gain: effects.float("heatmap", "intensity"), contrast: effects.float("heatmap", "contrast"),
             codeLow: scale.low, codeScale: 1 / max(scale.high - scale.low, 1),
             slotMs: Float(slotMs), candleCount: UInt32(times.count))
-        uniforms.contents().copyMemory(from: &globals, byteCount: header)
+        uniforms.contents().copyMemory(from: &globals, byteCount: MemoryLayout<HeatmapUniforms>.stride)
 
         let pixelsPerSlot = Double(camera.size.x) / (camera.hi - camera.lo)
         let pricePerPixel = (camera.maxPrice - camera.minPrice) / Double(max(camera.size.y, 1))
-        for segment in segments where segment.count > 0 {
+        let msPerPixel = Double(slotMs) / pixelsPerSlot
+        for (i, var segment) in segments.enumerated() where segment.count > 0 {
+            // A pause shorter than a pixel isn't shown, here as in the shader.
+            func reaches(_ end: UInt32, _ next: Int64) -> Bool { next > Int64(end) && Double(next - Int64(end)) < msPerPixel }
+            if i + 1 < segments.count {
+                let next = segments[i + 1].storage.startMs - segment.storage.startMs
+                if reaches(segment.endMs, next) { segment.endMs = UInt32(clamping: next) }
+            }
             let storage = segment.storage
             let start = storage.startMs, end = start + Int64(segment.endMs)
             let candleLow = max(lastCandle(at: start), 0), candleHigh = max(lastCandle(at: end), 0) + 1
             let width = (position(end, candle: candleHigh - 1) - position(start, candle: candleLow)) * pixelsPerSlot
             guard width > 0 else { continue } // the whole segment falls outside the candles or into a gap between them
 
-            let wanted = Self.minimumColumnWidth * Double(segment.count) / width
-            let level = min(wanted > 1 ? Int(log2(min(wanted, 1e9)).rounded(.up)) : 0, segment.levelCount - 1)
+            let level = Self.level(of: segment, width: width, msPerPixel: msPerPixel)
             var draw = HeatmapDrawUniforms(
                 startMs: start, firstHeader: 0, count: 0, endMs: segment.endMs,
                 candleLow: UInt32(candleLow), candleHigh: UInt32(candleHigh), referenceBucket: Int32(storage.referenceBucket),
@@ -138,22 +158,36 @@ final class HeatmapLayer {
                 draw.firstHeader = UInt32(first)
                 draw.count = UInt32(count)
                 draw.endMs = endMs
+                draw.level = UInt32(level)
                 let offset = header + draws.count * stride
-                (uniforms.contents() + offset).copyMemory(from: &draw, byteCount: stride)
-                draws.append(Draw(headers: headers, cellsOffset: cellsOffset, uniforms: uniforms, uniformsOffset: offset,
+                (uniforms.contents() + offset).copyMemory(from: &draw, byteCount: MemoryLayout<HeatmapDrawUniforms>.stride)
+                draws.append(Draw(pipeline: pipeline, headers: headers, cellsOffset: cellsOffset, uniforms: uniforms, uniformsOffset: offset,
                                   times: timesBuffer, instanceCount: count, baseInstance: first))
             }
             let columns = segment.columnCount(level: level)
             let covered = min(columns << level, segment.count)
-            add(storage.buffer, cellsOffset: storage.cellsOffset, first: storage.headerBase(level: level), count: columns,
-                endMs: covered < segment.count ? segment.startMs(covered) : segment.endMs)
             // The newest snapshots of the open segment aren't merged at this level yet. Drawn from the finer levels they
             // would be narrower than a pixel and could vanish between two pixel centers.
-            if covered < segment.count, let tail = mergeTail(of: segment, from: covered, level: level, slot: slot) {
-                add(tail, cellsOffset: MemoryLayout<OrderBookColumn>.stride, first: 0, count: 1, endMs: segment.endMs)
-            }
+            let tail = covered < segment.count ? mergeTail(of: segment, from: covered, level: level, slot: slot) : nil
+            var mergedEnd = covered < segment.count ? segment.startMs(covered) : segment.endMs
+            if let tail, reaches(mergedEnd, Int64(tail.startMs)) { mergedEnd = tail.startMs }
+            add(storage.buffer, cellsOffset: storage.cellsOffset, first: storage.headerBase(level: level), count: columns, endMs: mergedEnd)
+            if let tail { add(tail.buffer, cellsOffset: MemoryLayout<OrderBookColumn>.stride, first: 0, count: 1, endMs: segment.endMs) }
             keep(storage, frame: frame)
         }
+    }
+
+    /// The time level whose columns are about a pixel wide.
+    static func level(of segment: OrderBookSegment, width: Double, msPerPixel: Double) -> Int {
+        func level(_ snapshots: Double) -> Int { snapshots > 1 ? Int(log2(min(snapshots, 1e9)).rounded(.up)) : 0 }
+        var wanted = level(minimumColumnWidth * Double(segment.count) / width)
+        if segment.averageHoldMs > 0 {
+            // Pauses stretch the average. Go by the books themselves as long as no column reaches over a pause.
+            let byBooks = level(minimumColumnWidth * msPerPixel / segment.averageHoldMs)
+            wanted = max(wanted, min(byBooks, segment.holes.level(hiding: 0)))
+        }
+        // Merged columns fill what lies between their books, so a pause that can be seen needs finer ones.
+        return min(wanted, segment.holes.level(hiding: msPerPixel), segment.levelCount - 1)
     }
 
     /// Lets go of everything the GPU has finished with. True once nothing is held, so the layer can be dropped.
@@ -172,7 +206,7 @@ final class HeatmapLayer {
 
     // MARK: Candle axis
 
-    private func syncTimes(_ candles: [ChartCandle], from dirty: Int) {
+    private func syncTimes(_ candles: [ChartCandle], from dirty: Int, interval: TimeInterval?) {
         let start = min(dirty, times.count, candles.count)
         guard start < candles.count || times.count != candles.count else { return }
         times.removeSubrange(start...)
@@ -182,7 +216,7 @@ final class HeatmapLayer {
             if ms.isFinite, abs(ms) < 1e17 { previous = max(previous, Int64(ms.rounded())) } else if previous == .min { previous = 0 }
             times.append(previous)
         }
-        slotMs = OrderBookProbe.usualSpacing(candles)
+        slotMs = OrderBookProbe.usualSpacing(candles, interval: interval)
         for i in slots.indices { slots[i].timesDirty = min(slots[i].timesDirty, start) }
     }
 
@@ -228,9 +262,9 @@ final class HeatmapLayer {
     }
 
     /// Merges the snapshots from `first` on into one column. Nil when their books were all empty.
-    private func mergeTail(of segment: OrderBookSegment, from first: Int, level: Int, slot: Int) -> (any MTLBuffer)? {
-        let columns = segment.tail(from: first, below: level).filter { $0.rows > 0 }
-        guard let low = columns.map(\.low).min(), let end = columns.map({ $0.low + Int32($0.rows) }).max() else { return nil }
+    private func mergeTail(of segment: OrderBookSegment, from first: Int, level: Int, slot: Int) -> (buffer: any MTLBuffer, startMs: UInt32)? {
+        let all = segment.tail(from: first, below: level), columns = all.filter { $0.rows > 0 }
+        guard let start = columns.first?.startMs, let last = all.lastIndex(where: { $0.rows > 0 }), let low = columns.map(\.low).min(), let end = columns.map({ $0.low + Int32($0.rows) }).max() else { return nil }
         let rows = Int(end - low), header = MemoryLayout<OrderBookColumn>.stride
         let length = header + OrderBookPyramid.cellBound(rows: rows) * 2
         if (slots[slot].tail?.length ?? 0) < length {
@@ -247,8 +281,9 @@ final class HeatmapLayer {
         }
         OrderBookPyramid.build(cells, low: Int(low), rows: rows)
         buffer.contents().assumingMemoryBound(to: OrderBookColumn.self).pointee =
-            OrderBookColumn(offset: 0, low: low, rows: UInt32(rows), startMs: segment.startMs(first))
-        return buffer
+            OrderBookColumn(offset: 0, low: low, rows: UInt32(rows), startMs: start,
+                            endMs: all[last].endMs == 0 && last + 1 < all.count ? all[last + 1].startMs : all[last].endMs)
+        return (buffer, start)
     }
 
     private func uniformsBuffer(slot: Int, length: Int) -> (any MTLBuffer)? {

@@ -90,6 +90,21 @@ import Testing
         }
     }
 
+    @Test func aChartKeepsItsHeatmap() async throws {
+        try await check {
+            let renderer = ChartRenderer(useInMemoryShaderCache: true, pipelineCacheDirectory: nil)
+            renderer.candles = HeatmapRenderTests.candles(20)
+            renderer.effects = HeatmapRenderTests.effects()
+            let history = OrderBookHistory(bucketSize: 1)
+            for i in 0..<200 { history.append(makeBook(at: Double(i) * 6)) }
+            renderer.orderBook = history
+            let core = renderer.core
+            let pipeline = try #require(core.heatmapPipeline?.get(wait: true))
+            // The cells outlive the history only if the frames drew them.
+            return (core, { core.configure(layer: $0) }, [("heatmap", pipeline), ("cells", history.allSegments()[0].storage.buffer)])
+        }
+    }
+
     @Test func aDepthChartKeepsItsPipelines() async throws {
         try await check {
             let renderer = DepthChartRenderer(pipelineCacheDirectory: nil)

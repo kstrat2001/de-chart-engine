@@ -223,7 +223,7 @@ public struct ChartView: View {
                 .overlay {
                     if let orderBookHistory, effects.isEnabled("heatmap") {
                         OrderBookReadout(
-                            history: orderBookHistory, candles: candles, candleBuffer: candleBuffer, sampleCount: sampleCount,
+                            history: orderBookHistory, candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion, sampleCount: sampleCount,
                             viewport: viewport, size: geo.size, effects: effects,
                             showsPointer: style.showsCrosshair && effects.isEnabled("crosshair") && effects.bool("crosshair", "readout"),
                             liveState: liveState, crosshairState: crosshairState

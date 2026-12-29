@@ -98,4 +98,22 @@ import Testing
         }
         #expect(last != nil)
     }
+
+    /// Playback wants the whole recording at once: the same books as the replay, thinned evenly when there are too many.
+    @Test func recordedBooksCoverTheRecordingWithinALimit() async throws {
+        let btc = MarketSymbol("BTC"), source = source(speed: 60, history: 20)
+        let all = Array(source.recordedBooks(btc))
+        #expect(all == (try await books(self.source())))
+        for (limit, count) in [(2_000, 2_000), (1_999, 1_000), (300, 286), (1, 1)] {
+            let some = Array(source.recordedBooks(btc, limit: limit)), stride = (2_000 + limit - 1) / limit
+            #expect(some.count == count && some == Swift.stride(from: 0, to: 2_000, by: stride).map { all[$0] }, "limit \(limit)")
+        }
+        #expect(Array(source.recordedBooks(MarketSymbol("X"))).isEmpty)
+        #expect(Array(ReplaySource.synthetic(count: 10).recordedBooks(btc)).isEmpty)
+        var recording = try #require(source.recordings[btc])
+        recording.books = Array(all[..<9])
+        let recorded = ReplaySource(recordings: [btc: recording], booksPerCandle: 10)
+        #expect(Array(recorded.recordedBooks(btc)) == Array(all[..<9]))
+        #expect(Array(recorded.recordedBooks(btc, limit: 5)) == [0, 2, 4, 6, 8].map { all[$0] })
+    }
 }

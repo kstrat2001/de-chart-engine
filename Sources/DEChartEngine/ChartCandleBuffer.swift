@@ -8,7 +8,19 @@ struct ChartBufferMotion: Equatable, Sendable {
     /// Playback speed. 0 when the buffer isn't driven by playback.
     var candlesPerSecond = 0.0
 
+    /// Market time at the playhead, or nil when playback has no history.
+    var time: Date?
+    /// Seconds of market time per candle, known before a second candle shows it.
+    var interval: TimeInterval?
+
     var isPlayback: Bool { candlesPerSecond > 0 }
+
+    /// Nothing after this time, in milliseconds, has happened yet. Nil without playback.
+    var limitMs: Int64? {
+        guard isPlayback else { return nil }
+        guard let ms = time.map({ $0.timeIntervalSince1970 * 1000 }), ms.isFinite, abs(ms) < 1e17 else { return .min }
+        return Int64((ms + 1e-3).rounded(.down)) // a double can fall just short of a whole millisecond
+    }
 
     /// Takes over the buffer's motion after a sync up to `version`. Returns whether that data must be shown at once.
     /// A jump that arrived after the sync belongs to the next one.
@@ -140,7 +152,7 @@ public final class ChartCandleBuffer: @unchecked Sendable {
 
     /// `applyTail` for ChartPlayback: complete candles, then the forming one, with how the change should look.
     func applyPlayback(from dirtyFrom: Int, complete: ArraySlice<ChartCandle>, forming: ChartCandle?, jumps: Bool,
-                       candlesPerSecond: Double) -> UInt64 {
+                       candlesPerSecond: Double, time: Date?, interval: TimeInterval) -> UInt64 {
         state.withLock { s in
             let start = min(max(0, dirtyFrom), s.storage.count)
             s.storage.removeSubrange(start...)
@@ -148,6 +160,8 @@ public final class ChartCandleBuffer: @unchecked Sendable {
             if let forming { s.storage.append(forming) }
             let version = recordEdit(&s, dirtyFrom: start)
             s.motion.candlesPerSecond = candlesPerSecond
+            s.motion.time = time
+            s.motion.interval = interval
             if jumps { s.motion.lastJump = version }
             return version
         }

@@ -18,40 +18,50 @@ extension ChartView {
 /// Maps the pointer to the time and price span the heatmap shows there.
 enum OrderBookProbe {
     /// Usual distance between the newest candles in milliseconds, so a gap doesn't count.
-    static func usualSpacing(_ candles: [ChartCandle]) -> Int64 {
-        guard let seconds = GridTicks.sampleInterval(of: candles, near: candles.count - 1), seconds < 1e12 else { return 60_000 }
+    static func usualSpacing(_ candles: [ChartCandle], interval: TimeInterval? = nil) -> Int64 {
+        guard let seconds = interval ?? GridTicks.sampleInterval(of: candles, near: candles.count - 1), seconds < 1e12 else { return 60_000 }
         return max(1, Int64((seconds * 1000).rounded()))
     }
 
     /// The time at a position on the candle axis (candle index plus the fraction of its slot), or nil outside the candles.
-    static func time(at position: Double, candles: [ChartCandle]) -> Date? {
+    static func time(at position: Double, candles: [ChartCandle], interval: TimeInterval? = nil) -> Date? {
         guard position.isFinite, position >= 0, position < Double(candles.count) else { return nil }
         func ms(_ i: Int) -> Int64 {
             let value = candles[i].time.timeIntervalSince1970 * 1000
             return value.isFinite && abs(value) < 1e17 ? Int64(value.rounded()) : 0
         }
         let i = Int(position)
-        let usual = usualSpacing(candles)
+        let usual = usualSpacing(candles, interval: interval)
         var length = i + 1 < candles.count ? ms(i + 1) - ms(i) : usual
         if length <= 0 || Double(length) > Double(usual) * 1.5 { length = usual }
         return Date(timeIntervalSince1970: (Double(ms(i)) + (position - Double(i)) * Double(length)) / 1000)
     }
 
+    /// `resting(at:)` for a chart on a buffer: up to the playhead when a playback drives it.
+    static func resting(at location: CGPoint, size: CGSize, history: OrderBookHistory, buffer: ChartCandleBuffer,
+                        viewport: ChartViewport, sampleCount: Int, priceRange: (min: Double, max: Double)) -> OrderBookHistory.RestingSize? {
+        let motion = buffer.motion // before withCandles, which holds the buffer's lock
+        return buffer.withCandles {
+            resting(at: location, size: size, history: history, candles: $0, viewport: viewport, sampleCount: sampleCount,
+                    priceRange: priceRange, motion: motion)
+        }
+    }
+
     /// The largest size under a one-point square at `location` (origin top left).
     static func resting(at location: CGPoint, size: CGSize, history: OrderBookHistory, candles: [ChartCandle],
-                        viewport: ChartViewport, sampleCount: Int, priceRange: (min: Double, max: Double)) -> OrderBookHistory.RestingSize? {
+                        viewport: ChartViewport, sampleCount: Int, priceRange: (min: Double, max: Double), motion: ChartBufferMotion = .init()) -> OrderBookHistory.RestingSize? {
         guard size.width > 0, size.height > 0, location.x >= 0, location.x < size.width, location.y >= 0, location.y <= size.height,
               priceRange.max > priceRange.min, let bucket = history.bucketSize else { return nil }
         let (lo, hi) = viewport.visibleRange(candleCount: sampleCount)
         let slotsPerPoint = (hi - lo) / size.width
         let position = lo + location.x * slotsPerPoint
-        guard let from = time(at: position, candles: candles) else { return nil }
-        let to = time(at: min(position + slotsPerPoint, Double(candles.count) - 1e-9), candles: candles) ?? from
+        guard let from = time(at: position, candles: candles, interval: motion.interval) else { return nil }
+        let to = time(at: min(position + slotsPerPoint, Double(candles.count) - 1e-9), candles: candles, interval: motion.interval) ?? from
         let pricePerPoint = (priceRange.max - priceRange.min) / size.height
         let price = priceRange.max - location.y * pricePerPoint
         // Zoomed in, only the bucket under the pointer counts; zoomed out, a point covers several.
         let reach = pricePerPoint > bucket ? pricePerPoint / 2 : 0
-        return history.largestSize(from: from, to: max(from, to), prices: (price - reach)...(price + reach))
+        return history.largestSize(from: from, to: max(from, to), prices: (price - reach)...(price + reach), until: motion.limitMs)
     }
 }
 
@@ -61,6 +71,8 @@ struct OrderBookReadout: View {
     let history: OrderBookHistory
     let candles: [ChartCandle]
     let candleBuffer: ChartCandleBuffer?
+    /// Changes with the playhead, so the view is updated.
+    let candleVersion: UInt64
     let sampleCount: Int
     let viewport: ChartViewport
     let size: CGSize
@@ -78,11 +90,12 @@ struct OrderBookReadout: View {
 
     private var resting: OrderBookHistory.RestingSize? {
         guard showsPointer, let location = crosshairState.location, let range = priceRange else { return nil }
-        func probe(_ candles: [ChartCandle]) -> OrderBookHistory.RestingSize? {
-            OrderBookProbe.resting(at: location, size: size, history: history, candles: candles, viewport: viewport,
-                                   sampleCount: sampleCount, priceRange: range)
+        if let candleBuffer {
+            return OrderBookProbe.resting(at: location, size: size, history: history, buffer: candleBuffer, viewport: viewport,
+                                          sampleCount: sampleCount, priceRange: range)
         }
-        return candleBuffer.map { $0.withCandles(probe) } ?? probe(candles)
+        return OrderBookProbe.resting(at: location, size: size, history: history, candles: candles, viewport: viewport,
+                                      sampleCount: sampleCount, priceRange: range)
     }
 
     var body: some View {
@@ -108,7 +121,7 @@ struct OrderBookReadout: View {
         .allowsHitTesting(false)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Order book heatmap")
-        .accessibilityValue(voiceOver ? Self.summary(of: history) : "")
+        .accessibilityValue(voiceOver ? Self.summary(of: history, until: candleBuffer?.motion.limitMs) : "")
     }
 
     private func color(_ side: OrderBookHistory.Side) -> Color {
@@ -120,9 +133,9 @@ struct OrderBookReadout: View {
         "\(ChartCrosshair.formatVolume(resting.size)) \(resting.side == .bid ? "bid" : "ask") resting at \(ChartCrosshair.formatPrice(resting.price, span: span))"
     }
 
-    /// The newest book's largest order on each side, in words.
-    static func summary(of history: OrderBookHistory) -> String {
-        let (bid, ask) = history.newestWalls()
+    /// The largest order on each side of the newest book, or of the newest one at `until`, in words.
+    static func summary(of history: OrderBookHistory, until: Int64? = nil) -> String {
+        let (bid, ask) = history.newestWalls(until: until)
         let parts = [bid, ask].compactMap { wall in
             wall.map { "largest \($0.side == .bid ? "bid" : "ask") \(ChartCrosshair.formatVolume($0.size)) at \(ChartCrosshair.formatPrice($0.price, span: $0.price * 0.01))" }
         }

@@ -2,14 +2,37 @@ import Foundation
 import Metal
 
 /// One column of cells: a snapshot, or the maximum over a power of two of them. Must match HeatmapColumn in Chart.metal.
+///
+/// A pause between snapshots is one or more columns without rows ("pads"), so books on both sides can share a segment.
 struct OrderBookColumn {
     /// First cell, relative to the segment's cells.
     var offset: UInt32
     /// Lowest price bucket.
     var low: Int32
     var rows: UInt32
-    /// Start relative to the segment's start. A column ends where the next one begins.
+    /// Start of the first book in it, relative to the segment's start.
     var startMs: UInt32
+    /// Where its last book ends. 0 is where the snapshot after it begins. For a pad, the start of the book after the pause.
+    var endMs: UInt32 = 0
+
+    var isPad: Bool { rows == 0 && endMs != 0 }
+}
+
+/// The longest stretch without a book that merged columns paint over, for each time level.
+struct OrderBookHoles: Equatable {
+    private var longest = SIMD16<UInt32>()
+
+    /// Snapshots `i` and `j` follow each other with nothing between them for `ms`.
+    mutating func add(between i: Int, and j: Int, ms: UInt32) {
+        for level in min(Int.bitWidth - (i ^ j).leadingZeroBitCount, 16)..<16 { longest[level] = max(longest[level], ms) }
+    }
+
+    /// The coarsest level that hides no stretch longer than `ms`.
+    func level(hiding ms: Double) -> Int {
+        var level = 0
+        while level < 15, Double(longest[level + 1]) <= ms { level += 1 }
+        return level
+    }
 }
 
 /// Price pyramid of one column: level p holds one cell per 4^p buckets, aligned to multiples of 4^p in absolute
@@ -82,7 +105,15 @@ final class OrderBookStorage: @unchecked Sendable {
         self.buffer = buffer
     }
 
-    var byteCount: Int { buffer.length }
+    /// What the system really set aside, which is more than the length asked for.
+    var byteCount: Int { buffer.allocatedSize + histogram.byteCount }
+
+    /// `byteCount` before allocating. Metal rounds up to whole pages above one page.
+    static func byteCount(columns: Int, cells: Int) -> Int {
+        let length = headerCount(columns) * MemoryLayout<OrderBookColumn>.stride + cells * 2
+        return (length > pageSize ? (length + pageSize - 1) / pageSize * pageSize : length) + SizeHistogram().byteCount
+    }
+    static let pageSize = 16 << 10
     var columns: UnsafeMutablePointer<OrderBookColumn> { buffer.contents().assumingMemoryBound(to: OrderBookColumn.self) }
     var cells: UnsafeMutablePointer<UInt16> { (buffer.contents() + cellsOffset).assumingMemoryBound(to: UInt16.self) }
 
@@ -101,11 +132,16 @@ final class OrderBookStorage: @unchecked Sendable {
     }
 }
 
-/// A run of snapshots without a pause, as published to readers.
+/// A run of snapshots, as published to readers.
 struct OrderBookSegment: @unchecked Sendable {
     var storage: OrderBookStorage
-    /// Snapshots readers may look at.
+    /// Snapshots readers may look at, with the pads between them.
     var count: Int
+    /// Snapshots without the pads.
+    var books = 0
+    /// Average time a book is shown, up to the newest one. 0 without pads.
+    var averageHoldMs = 0.0
+    var holes = OrderBookHoles()
     /// Where the newest snapshot ends, relative to the segment's start.
     var endMs: UInt32
     /// Closed segments have every time level complete; an open one only the columns whose snapshots have all arrived.
@@ -123,6 +159,27 @@ struct OrderBookSegment: @unchecked Sendable {
 
     func column(level: Int, _ index: Int) -> OrderBookColumn { storage.columns[storage.headerBase(level: level) + index] }
     func startMs(_ index: Int) -> UInt32 { storage.columns[index].startMs }
+
+    /// The segment as it was at `ms`, or nil before its first snapshot. Nothing in the result comes from later.
+    func cut(at ms: Int64) -> OrderBookSegment? {
+        guard count > 0, ms >= storage.startMs else { return nil }
+        let t = min(ms, storage.startMs + 1 << 32) - storage.startMs
+        var lo = 0, hi = count
+        while hi - lo > 1 {
+            let mid = (lo + hi) / 2
+            if Int64(startMs(mid)) <= t { lo = mid } else { hi = mid }
+        }
+        // Pads know when the next book comes.
+        while hi > 1, storage.columns[hi - 1].isPad { hi -= 1 }
+        var result = self
+        if hi < count {
+            result.count = hi
+            result.isClosed = false
+            result.endMs = startMs(hi)
+        }
+        result.endMs = UInt32(min(Int64(result.endMs), t))
+        return result
+    }
 
     /// The snapshot shown at a time relative to the segment's start.
     private func snapshot(at ms: Double) -> Int? {
@@ -229,50 +286,84 @@ final class OrderBookSegmentWriter {
     private let device: any MTLDevice
     private(set) var count = 0
     private(set) var cellsUsed = 0
+    private(set) var books = 0
+    private(set) var holes = OrderBookHoles()
+    private var litMs = 0.0
+    private var lastBook = 0
+    private var lastLit = -1
+    private var runStart = 0
+    private var mergedColumns = 0
     private var low = Int.max
     private var high = Int.min
     private let headerBases: [Int]
 
+    var averageHoldMs: Double { count > books && books > 1 ? litMs / Double(books - 1) : 0 }
+
     /// Merged columns cover the whole price range seen so far, so a range beyond this starts a new segment.
     private static let maximumRows = 4 * OrderBookHistory.maximumBuckets
 
-    init?(device: any MTLDevice, ms: Int64, bucket: Double, first: ColumnScratch, cellsPerColumn: Double?, byteLimit: Int) {
+    /// Columns and cells to allocate for a segment that starts with `first`.
+    static func capacity(first: ColumnScratch, cellsPerColumn: Double?, byteLimit: Int) -> (columns: Int, cells: Int) {
         let own = OrderBookPyramid.cellBound(rows: first.rows)
         // The time levels double the cells, and a little more because merged columns span the price's movement.
         let perColumn = Int((cellsPerColumn.map { max($0 * 1.15, Double(own)) } ?? Double(own) * 2.6).rounded(.up))
-        // Room for a few steps of price movement beyond the first book, whatever the estimate says.
-        let slack = Self.reserve(rows: 2 * first.rows + 64, columns: 1_024)
+        func headers(_ columns: Int) -> Int { OrderBookStorage.headerCount(columns) * MemoryLayout<OrderBookColumn>.stride }
+        // Room to finish the time levels after a few steps of price movement, whatever the estimate says.
+        func cells(_ columns: Int) -> Int {
+            columns * perColumn + (Int.bitWidth - columns.leadingZeroBitCount + 1) * OrderBookPyramid.cellBound(rows: 2 * first.rows + 64)
+        }
+        // Whole pages, so rounding up can't exceed the limit.
+        let available = (byteLimit - SizeHistogram().byteCount) / OrderBookStorage.pageSize * OrderBookStorage.pageSize
         var columns = 1_024
-        while columns > 64, columns * (32 + 2 * perColumn) + 2 * slack > byteLimit { columns /= 2 }
-        let cells = max(min(columns * perColumn, max(byteLimit - columns * 32, 0) / 2), slack) + slack
+        while columns > 64, headers(columns) + 2 * cells(columns) > available { columns /= 2 }
+        return (columns, min(cells(columns), (available - headers(columns)) / 2))
+    }
+
+    init?(device: any MTLDevice, ms: Int64, bucket: Double, first: ColumnScratch, capacity: (columns: Int, cells: Int)) {
         guard let storage = OrderBookStorage(device: device, startMs: ms, bucketSize: bucket, referenceBucket: first.center,
-                                             columnCapacity: columns, cellCapacity: cells) else { return nil }
+                                             columnCapacity: capacity.columns, cellCapacity: capacity.cells) else { return nil }
         self.storage = storage
         self.device = device
-        var bases = [0], n = columns
+        var bases = [0], n = capacity.columns
         while n > 1 { bases.append(bases.last! + n); n = (n + 1) / 2 }
         headerBases = bases
     }
 
-    /// Cells that one append plus closing the segment may need: a merged column per time level each.
-    private static func reserve(rows: Int, columns: Int) -> Int {
-        (2 * (Int.bitWidth - columns.leadingZeroBitCount) + 1) * OrderBookPyramid.cellBound(rows: rows)
-    }
-
     func relative(_ ms: Int64) -> UInt32 { UInt32(clamping: ms - storage.startMs) }
 
-    func fits(_ column: ColumnScratch, ms: Int64, bucket: Double) -> Bool {
-        guard count < storage.columnCapacity, bucket == storage.bucketSize, ms - storage.startMs < 1 << 31 else { return false }
+    /// Whether the segment takes `pads` and then the snapshot, and can still complete its time levels.
+    func fits(_ column: ColumnScratch, pads: Int, ms: Int64, bucket: Double) -> Bool {
+        let n = count + pads + 1
+        guard n <= storage.columnCapacity, bucket == storage.bucketSize, ms - storage.startMs < 1 << 31 else { return false }
+        // The run has outgrown the place it began at: its merged columns would reach over the pause before it.
+        if pads == 0, runStart > 0, n - runStart > 1 << runStart.trailingZeroBitCount { return false }
         // A segment that began with empty books has its price reference still to prove useful.
         if low > high, column.rows > 0, abs(column.low - storage.referenceBucket) > Self.maximumRows { return false }
         let lo = column.rows > 0 ? min(low, column.low) : low
         let hi = column.rows > 0 ? max(high, column.low + column.rows - 1) : high
         guard lo <= hi else { return true }
         let rows = hi - lo + 1
-        return rows <= Self.maximumRows && cellsUsed + Self.reserve(rows: rows, columns: storage.columnCapacity) <= storage.cellCapacity
+        let missing = 1 + OrderBookStorage.headerCount(n) - n - mergedColumns
+        return rows <= Self.maximumRows && cellsUsed + missing * OrderBookPyramid.cellBound(rows: rows) <= storage.cellCapacity
+    }
+
+    /// Pads that bring the next book to a multiple of `alignment`, a power of two. At least one: it marks the pause.
+    func pads(alignment: Int) -> Int { (count / alignment + 1) * alignment - count }
+
+    /// Marks a pause from `start` until the book at `ms`, which follows.
+    func appendPads(_ n: Int, from start: Int64, until ms: Int64) {
+        litMs += Double(start - storage.startMs) - Double(storage.columns[lastBook].startMs)
+        lastBook = -1
+        for _ in 0..<n {
+            storage.columns[count] = OrderBookColumn(offset: 0, low: 0, rows: 0, startMs: relative(start), endMs: relative(ms))
+            count += 1
+            mergeCompletedColumns()
+        }
+        runStart = count
     }
 
     func append(_ column: ColumnScratch, ms: Int64, histogram: inout SizeHistogram) {
+        let start = relative(ms)
         let cells = storage.cells + cellsUsed
         for row in 0..<column.rows {
             let code = column.code(row)
@@ -280,14 +371,23 @@ final class OrderBookSegmentWriter {
             if code != 0 { histogram.add(code); storage.histogram.add(code) }
         }
         OrderBookPyramid.build(cells, low: column.low, rows: column.rows)
-        storage.columns[count] = OrderBookColumn(offset: UInt32(cellsUsed), low: Int32(column.low), rows: UInt32(column.rows), startMs: relative(ms))
+        storage.columns[count] = OrderBookColumn(offset: UInt32(cellsUsed), low: Int32(column.low), rows: UInt32(column.rows), startMs: start)
         cellsUsed += OrderBookPyramid.cellCount(low: column.low, rows: column.rows)
         if column.rows > 0 {
             low = min(low, column.low)
             high = max(high, column.low + column.rows - 1)
+            if lastLit >= 0, lastLit + 1 < count { holes.add(between: lastLit, and: count, ms: start - storage.columns[lastLit + 1].startMs) }
+            lastLit = count
         }
+        if books > 0, lastBook >= 0 { litMs += Double(start - storage.columns[lastBook].startMs) }
+        lastBook = count
+        books += 1
         count += 1
-        // Every pair completed by this snapshot is merged into the next level.
+        mergeCompletedColumns()
+    }
+
+    /// Merges every pair completed by the newest column into the next level.
+    private func mergeCompletedColumns() {
         var level = 0
         while level + 1 < headerBases.count, count & ((2 << level) - 1) == 0 {
             let index = (count >> (level + 1)) - 1
@@ -312,15 +412,17 @@ final class OrderBookSegmentWriter {
     private func merge(level: Int, _ a: Int, _ b: Int?, into index: Int) {
         let source = storage.columns + headerBases[level]
         let target = storage.columns + headerBases[level + 1] + index
+        mergedColumns += 1
         let first = source[a]
         // A lone or empty partner adds nothing: point at the same cells.
-        guard let b, source[b].rows > 0 else { target.pointee = first; return }
+        guard let b else { target.pointee = first; return }
         let second = source[b]
-        guard first.rows > 0 else {
-            target.pointee = second
-            target.pointee.startMs = first.startMs
+        guard second.rows > 0 else {
+            target.pointee = first
+            if first.rows > 0, first.endMs == 0 { target.pointee.endMs = second.startMs }
             return
         }
+        guard first.rows > 0 else { target.pointee = second; return }
         let lo = min(first.low, second.low)
         let hi = max(first.low + Int32(first.rows), second.low + Int32(second.rows))
         let rows = Int(hi - lo)
@@ -330,15 +432,19 @@ final class OrderBookSegmentWriter {
             OrderBookPyramid.merge(storage.cells + Int(column.offset), into: cells + Int(column.low - lo), rows: Int(column.rows))
         }
         OrderBookPyramid.build(cells, low: Int(lo), rows: rows)
-        target.pointee = OrderBookColumn(offset: UInt32(cellsUsed), low: lo, rows: UInt32(rows), startMs: first.startMs)
+        target.pointee = OrderBookColumn(offset: UInt32(cellsUsed), low: lo, rows: UInt32(rows),
+                                         startMs: first.startMs, endMs: second.endMs)
         cellsUsed += OrderBookPyramid.cellCount(low: Int(lo), rows: rows)
     }
 
-    /// A copy without the unused reserve, or nil when that would save less than a quarter.
+    /// Size of a copy without the unused reserve, or nil when that would save less than a quarter.
+    var compactedByteCount: Int? {
+        let bytes = OrderBookStorage.byteCount(columns: count, cells: max(cellsUsed, 1))
+        return bytes < storage.byteCount * 3 / 4 ? bytes : nil
+    }
+
     func compacted() -> OrderBookStorage? {
-        let headers = OrderBookStorage.headerCount(count) * MemoryLayout<OrderBookColumn>.stride
-        guard headers + cellsUsed * 2 < storage.byteCount * 3 / 4,
-              let copy = OrderBookStorage(device: device, startMs: storage.startMs, bucketSize: storage.bucketSize,
+        guard let copy = OrderBookStorage(device: device, startMs: storage.startMs, bucketSize: storage.bucketSize,
                                           referenceBucket: storage.referenceBucket, columnCapacity: count, cellCapacity: max(cellsUsed, 1)) else { return nil }
         var n = count, level = 0
         while true {

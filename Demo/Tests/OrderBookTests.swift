@@ -49,6 +49,47 @@ import UniformTypeIdentifiers
         #expect(model.orderBook.history.count == 3)
     }
 
+    /// In playback the whole recording's book is there, inside the budget, and the chart shows it up to the playhead.
+    @Test func playbackShowsTheRecordingsBookUpToThePlayhead() async throws {
+        let replay = try #require(AppEnvironment.makeSource(.replay) as? ReplaySource), btc = MarketSymbol("BTC")
+        let candles = try #require(replay.recordings[btc]).candles
+        let book = PlaybackBook()
+        book.fill(from: replay, symbol: btc)
+        await book.task?.value
+        let history = try #require(book.history), range = try #require(history.timeRange)
+        #expect(history.count == 40_000 && history.byteCount <= history.memoryBudget, "\(history.count) in \(history.byteCount)")
+        #expect(range.lowerBound == candles[0].openTime && range.upperBound >= candles[19_999].openTime)
+        // Another interval or a look at the settings keeps it; another market doesn't, and live data has none.
+        book.fill(from: replay, symbol: btc)
+        #expect(book.history === history)
+        book.fill(from: replay, symbol: MarketSymbol("ETH"))
+        #expect(book.history !== history && book.history != nil)
+        book.clear()
+        #expect(book.history == nil)
+        book.fill(from: ReplaySource.synthetic(count: 10), symbol: btc)
+        #expect(book.history == nil)
+
+        let playback = ChartPlayback(candles: candles.map(\.chartCandle), leadIn: 140)
+        let renderer = ChartRenderer()
+        renderer.candleBuffer = playback.candleBuffer
+        renderer.effects = LookModel(launch: LaunchOptions(arguments: ["--heatmap"])).effects
+        renderer.orderBook = history
+        for position in [150.0, 9_000.3, 19_990] {
+            playback.seek(to: try #require(playback.history.first).time.addingTimeInterval(position * 60))
+            renderer.notifyCandleBufferChanged()
+            renderer.viewport = ChartViewport(visibleCount: 130, rightEdge: playback.position + 12)
+            let image = try #require(renderer.snapshot(width: 2400, height: 1200))
+            if let directory = ProcessInfo.processInfo.environment["DECHART_RENDER_DIR"] { try write(image, to: directory, "playback-\(Int(position))") }
+        }
+    }
+
+    private func write(_ image: CGImage, to directory: String, _ name: String) throws {
+        let url = URL(fileURLWithPath: directory).appendingPathComponent("\(name).png")
+        let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, image, nil)
+        #expect(CGImageDestinationFinalize(destination))
+    }
+
     /// The replay as the app plays it: history arrives with its books, and the heatmap draws behind the candles.
     @Test func replayFillsTheHeatmap() async throws {
         let model = ChartModel(sourceKind: .replay, makeSource: AppEnvironment.makeSource)
@@ -75,10 +116,7 @@ import UniformTypeIdentifiers
             for (name, visible, right) in [("demo", 130.0, nil), ("demo-close", 40, nil), ("demo-far", 500, nil), ("demo-back", 150, 330)] as [(String, Double, Double?)] {
                 renderer.viewport = ChartViewport(visibleCount: visible, rightEdge: right)
                 let image = try #require(renderer.snapshot(width: 2400, height: 1200))
-                let url = URL(fileURLWithPath: directory).appendingPathComponent("\(name).png")
-                let destination = try #require(CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil))
-                CGImageDestinationAddImage(destination, image, nil)
-                #expect(CGImageDestinationFinalize(destination))
+                try write(image, to: directory, name)
             }
         }
     }
