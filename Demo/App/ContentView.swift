@@ -75,6 +75,9 @@ private struct ChartPane: View {
         ChartView(candleBuffer: model.candleBuffer, version: model.candleVersion, viewport: $look.viewport,
                   series: look.series, effects: look.effects, style: look.style,
                   title: "\(model.symbol.displayName) · \(model.interval.rawValue)")
+            .chartShaders(DemoShaders.all) { status in
+                look.shaderErrors = Dictionary(status.compactMap { s in s.error.map { (s.effectID, $0.description) } }, uniquingKeysWith: { a, _ in a })
+            }
             .overlay(alignment: .bottomLeading) { caption }
             .overlay(alignment: .topTrailing) { hud }
     }

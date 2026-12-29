@@ -25,6 +25,8 @@ public struct ChartView: View {
     @State private var liveState = ChartLiveState()
     @State private var crosshairState = CrosshairState()
     private let externalViewport: Binding<ChartViewport>?
+    private var shaders: [ChartShader] = []
+    private var onShaderStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)?
 
     /// Creates a chart whose pan/zoom state is kept inside the view.
     /// - Parameters:
@@ -117,6 +119,16 @@ public struct ChartView: View {
         self.onFirstFramePresented = onFirstFramePresented
         self.onRendererReady = onRendererReady
         self.externalViewport = viewport
+    }
+
+    /// Adds custom effects, drawn over the finished chart in this order. Their values come from the chart's `effects`
+    /// (see `ChartEffects.adding`). `onStatusChange` reports when a shader is ready or why it can't be used.
+    /// Labels, the crosshair and other overlays are SwiftUI views above the chart, so effects don't change them.
+    public func chartShaders(_ shaders: [ChartShader], onStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)? = nil) -> ChartView {
+        var view = self
+        view.shaders = shaders
+        view.onShaderStatusChange = onStatusChange
+        return view
     }
 
     private var viewport: ChartViewport {
@@ -259,7 +271,8 @@ public struct ChartView: View {
     private var content: ChartContent {
         ChartContent(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
                      lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState,
-                     onFirstFramePresented: onFirstFramePresented, onRendererReady: onRendererReady)
+                     onFirstFramePresented: onFirstFramePresented, onRendererReady: onRendererReady,
+                     shaders: shaders, onShaderStatusChange: onShaderStatusChange)
     }
 
     private func currentPriceRange() -> (min: Double, max: Double)? {
@@ -514,6 +527,8 @@ struct ChartContent {
     var liveState: ChartLiveState?
     var onFirstFramePresented: (@MainActor @Sendable () -> Void)?
     var onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)?
+    var shaders: [ChartShader] = []
+    var onShaderStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)?
 
     @MainActor func apply(to renderer: ChartRenderer, viewport: ChartViewport) {
         let recorder = ChartPerfMonitor.recorder
@@ -539,6 +554,8 @@ struct ChartContent {
         renderer.series = series
         renderer.effects = effects
         renderer.style = style
+        renderer.onShaderStatusChange = onShaderStatusChange
+        renderer.shaders = shaders
         if renderer.liveState !== liveState { renderer.liveState = liveState }
         renderer.viewport = viewport
     }

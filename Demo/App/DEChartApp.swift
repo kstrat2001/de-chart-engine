@@ -59,10 +59,10 @@ struct DEChartApp: App {
 ///
 ///     --replay                 synthetic replay data instead of Hyperliquid
 ///     --series candles|line|both
-///     --preset <name>          one of the built-in presets
+///     --preset <name>          one of the presets in the panel's menu
 ///     --effects                open the effects panel (the showcase slides it open by itself)
 ///     --no-panel               keep the panel closed during the showcase
-///     --panel-section <id>     scroll the panel to a section: top, line, live, glow or grid
+///     --panel-section <id>     scroll the panel to a section: top or an effect id such as glow or aurora
 ///     --window <W>x<H>         set the window content size (macOS)
 ///     --showcase               run the scripted tour (uses replay data)
 ///     --clean                  hide controls for clean capture
@@ -104,7 +104,7 @@ struct LaunchOptions {
         default: break
         }
         if let name = value("--preset") {
-            preset = ChartPreset.builtIn.first { $0.name.lowercased() == name.lowercased() }
+            preset = DemoShaders.allPresets.first { $0.name.lowercased() == name.lowercased() }
         }
         panelSection = value("--panel-section")
         showcase = arguments.contains("--showcase")
