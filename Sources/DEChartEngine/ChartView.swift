@@ -549,11 +549,11 @@ import AppKit
 
 /// A layer-backed view whose CAMetalLayer the renderer draws into from its display-link thread.
 final class ChartLayerView: NSView {
-    let renderer: ChartRenderer
+    let renderer: any ChartLayerRenderer
     var onScroll: ((CGFloat, CGFloat, CGFloat) -> Void)?
     private let metalLayer = CAMetalLayer()
 
-    init(renderer: ChartRenderer) {
+    init(renderer: any ChartLayerRenderer) {
         self.renderer = renderer
         super.init(frame: .zero)
         wantsLayer = true
@@ -647,12 +647,12 @@ import UIKit
 
 /// A view whose CAMetalLayer the renderer draws into from its display-link thread.
 final class ChartLayerView: UIView {
-    let renderer: ChartRenderer
+    let renderer: any ChartLayerRenderer
 
     override class var layerClass: AnyClass { CAMetalLayer.self }
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
-    init(renderer: ChartRenderer) {
+    init(renderer: any ChartLayerRenderer) {
         self.renderer = renderer
         super.init(frame: .zero)
     }
