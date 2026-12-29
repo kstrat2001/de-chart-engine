@@ -17,7 +17,7 @@ struct EffectsPanel: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     header.id(Self.topID)
-                    ForEach(EffectLibrary.builtIn) { manifest in
+                    ForEach(look.effects.manifests) { manifest in
                         section(manifest).id(manifest.id)
                     }
                 }
@@ -48,7 +48,7 @@ struct EffectsPanel: View {
                     let scoped = url.startAccessingSecurityScopedResource()
                     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                     let data = try await Task.detached { try Data(contentsOf: url) }.value
-                    look.load(try ChartPreset(jsonData: data))
+                    look.load(try ChartPreset(jsonData: data, manifests: DemoShaders.manifests))
                     error = nil
                 } catch {
                     self.error = "Couldn't load preset: \(error.localizedDescription)"
@@ -109,6 +109,9 @@ struct EffectsPanel: View {
                 }
             }
             .help(manifest.summary)
+            if let error = look.shaderErrors[manifest.id] {
+                Text(error).font(.caption.monospaced()).foregroundStyle(.red).textSelection(.enabled)
+            }
             ForEach(manifest.parameters) { parameter in
                 // Equatable rows: when one value changes (a slider drag, the showcase), only that row re-renders.
                 ParameterRow(parameter: parameter,

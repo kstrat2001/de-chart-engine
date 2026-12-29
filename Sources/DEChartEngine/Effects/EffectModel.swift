@@ -77,6 +77,16 @@ public struct EffectParameter: Sendable, Equatable, Codable, Identifiable {
         EffectParameter(key: key, name: name, kind: .color, defaultValue: .color(value), help: help)
     }
 
+    /// sanitized(_:) returns the default as is when it can't be used, so check it on its own.
+    var hasUsableDefault: Bool {
+        switch (kind, defaultValue) {
+        case (.float, .float(let v)): v.isFinite
+        case (.toggle, .toggle): true
+        case (.color, .color(let c)): c.x.isFinite && c.y.isFinite && c.z.isFinite && c.w.isFinite
+        default: false
+        }
+    }
+
     /// Returns `value` coerced to this parameter: the right kind, clamped to the range. Mismatches fall back to the default.
     public func sanitized(_ value: EffectValue?) -> EffectValue {
         switch (kind, value) {
@@ -122,6 +132,29 @@ public struct EffectManifest: Sendable, Equatable, Codable, Identifiable {
     public func parameter(_ key: String) -> EffectParameter? {
         parameters.first { $0.key == key }
     }
+
+    /// Why an app or a preset file can't use this manifest, or nil. Editors rely on ranges being ordered and keys unique.
+    var problem: String? {
+        if id.isEmpty { return "the manifest has no id" }
+        var keys: Set<String> = []
+        for p in parameters {
+            if p.key.isEmpty { return "a parameter has no key" }
+            if !keys.insert(p.key).inserted { return "two parameters share the key \"\(p.key)\"" }
+            if p.kind == .float {
+                guard let min = p.min, let max = p.max, min.isFinite, max.isFinite, min < max else {
+                    return "the parameter \"\(p.key)\" needs a range from a lower to a higher number"
+                }
+            }
+            // Compared before clamping, so a default outside the range or of another kind is found.
+            if p.sanitized(p.defaultValue) != p.defaultValue || !p.hasUsableDefault {
+                return "the default of the parameter \"\(p.key)\" doesn't fit its kind or range"
+            }
+        }
+        if let strengthKey, parameter(strengthKey)?.kind != .float {
+            return "the strength key \"\(strengthKey)\" isn't a number parameter"
+        }
+        return nil
+    }
 }
 
 /// The current settings of one effect.
@@ -139,6 +172,6 @@ public struct EffectState: Sendable, Equatable, Codable, Identifiable {
     /// All parameters at their defaults.
     public init(manifest: EffectManifest) {
         self.init(id: manifest.id, enabled: manifest.enabledByDefault,
-                  values: Dictionary(uniqueKeysWithValues: manifest.parameters.map { ($0.key, $0.defaultValue) }))
+                  values: Dictionary(manifest.parameters.map { ($0.key, $0.defaultValue) }, uniquingKeysWith: { first, _ in first }))
     }
 }

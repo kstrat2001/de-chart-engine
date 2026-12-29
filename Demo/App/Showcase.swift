@@ -40,6 +40,7 @@ final class Showcase {
             edits(&effects)
             return effects
         }
+        func custom(_ name: String) -> ChartEffects { DemoShaders.presets.first { $0.name == name }?.effects ?? .standard }
         let bare = with(.classic) { $0.setEnabled(false, "grid") }
         func wave(_ p: Double, cycles: Double = 1) -> Float { Float(0.5 - 0.5 * cos(p * cycles * 2 * .pi)) }
 
@@ -58,6 +59,10 @@ final class Showcase {
                 // Slow easing at first, so the candle visibly grows and shrinks with each tick, then a fast, pulsing one.
                 e.set(.float(0.45 - 0.37 * wave(p)), "live", "smoothing")
                 e.set(.float(p > 0.5 ? 0.6 : 0), "live", "pulse")
+            },
+            Step(caption: "Order book heatmap", duration: 9, series: .candles, look: with(.classic) { $0.setEnabled(true, "heatmap") },
+                 visibleCount: 110, section: "heatmap") { e, p in
+                e.set(.float(2.3 + 1.5 * wave(p)), "heatmap", "contrast")
             },
             Step(caption: "Line over candles", duration: 5, series: .candlesAndLine,
                  look: with(.classic) { $0.setEnabled(false, "glow"); $0.set(.toggle(false), "line", "fill") }, visibleCount: 100, section: "line"),
@@ -88,6 +93,11 @@ final class Showcase {
             Step(caption: "Presets: Neon", duration: 4, series: .line, look: ChartPreset.neon.effects, visibleCount: 200, section: "top", preset: "Neon"),
             Step(caption: "Presets: Ember", duration: 4, series: .line, look: ChartPreset.ember.effects, visibleCount: 200, section: "top", preset: "Ember"),
             Step(caption: "Presets: Synthwave", duration: 4, series: .candlesAndLine, look: ChartPreset.synthwave.effects, visibleCount: 200, section: "top", preset: "Synthwave"),
+            Step(caption: "Custom shaders: bloom", duration: 6, series: .candles, look: custom("Bloom"), visibleCount: 110, section: "bloom", preset: "Bloom") { e, p in
+                e.set(.float(1.1 + 1.1 * wave(p)), "bloom", "intensity")
+            },
+            Step(caption: "Custom shaders: aurora", duration: 9, series: .candles, look: custom("Aurora"), visibleCount: 120, section: "aurora", preset: "Aurora"),
+            Step(caption: "Custom shaders: CRT", duration: 7, series: .candles, look: custom("CRT"), visibleCount: 100, section: "crt", preset: "CRT"),
             Step(caption: "Zoom out", duration: 6, series: .line, look: ChartPreset.neon.effects, visibleCount: 420),
             Step(caption: "DEChartEngine", duration: 5, series: .candlesAndLine, look: ChartPreset.neon.effects, visibleCount: 140, section: "top"),
         ]
@@ -105,7 +115,7 @@ final class Showcase {
         if model.sourceKind != .replay { model.sourceKind = .replay } else { model.restart() }
         look.viewport = ChartViewport(visibleCount: Self.steps[0].visibleCount)
         look.series = Self.steps[0].series
-        look.effects = Self.steps[0].look
+        look.effects = Self.steps[0].look.adding(DemoShaders.manifests)
         task = Task { [weak self] in
             // Let replay history load before the first frame of the tour.
             try? await Task.sleep(for: .seconds(1))
@@ -153,7 +163,7 @@ final class Showcase {
         var effects = ChartEffects.interpolate(from, step.look, Float(blend))
         step.animate?(&effects, p)
 
-        look.effects = effects
+        look.effects = effects.adding(DemoShaders.manifests)
         if look.series != step.series { look.series = step.series }
         let count = previous.visibleCount + (step.visibleCount - previous.visibleCount) * blend
         look.viewport = ChartViewport(visibleCount: count)

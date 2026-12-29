@@ -51,6 +51,13 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public var effects: ChartEffects = .standard { didSet { core.update { $0.effects = effects } } }
     public var viewport = ChartViewport() { didSet { core.update { $0.viewport = viewport } } }
     public var style = ChartStyle() { didSet { core.update { $0.style = style } } }
+    /// Order book history for the "heatmap" effect. Shared by reference: snapshots appended to it show up on the next frame.
+    public var orderBook: OrderBookHistory? {
+        didSet {
+            core.update { $0.orderBook = orderBook }
+            if orderBook != nil { _ = core.heatmapPipeline?.get(wait: false) } // so it is ready when the effect is
+        }
+    }
     /// Receives the last price's position for a SwiftUI label (see ChartLiveState).
     public var liveState: ChartLiveState? { didSet { core.update { $0.liveState = liveState } } }
     /// Called once on the main actor immediately after the first real chart frame commits/presents on the GPU.
@@ -75,6 +82,7 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public static let pixelFormat = ChartRenderCore.pixelFormat
 
     let core: ChartRenderCore
+    lazy var shaderRegistry = ChartShaderRegistry(core: core)
     private var displayLink: ChartDisplayLinkDriver?
 
     public override init() {
@@ -180,10 +188,14 @@ struct RenderInputs: Sendable {
     var lineValues: [Double]?
     var series: ChartSeries = .candles
     var effects: ChartEffects = .standard
+    /// Custom effects that are ready to draw; the version changes with the list.
+    var shaders: [CompiledChartShader] = []
+    var shaderVersion = 0
     var viewport = ChartViewport()
     var style = ChartStyle()
     var dataVersion = 0
     var liveState: ChartLiveState?
+    var orderBook: OrderBookHistory?
     var onFirstFramePresented: (@MainActor @Sendable () -> Void)?
     var didReportFirstFrame = false
     var scale: Float = 2
@@ -197,7 +209,7 @@ struct RenderInputs: Sendable {
 /// waits until the previous driver of that layer has invalidated its link, so two links never drive one layer.
 final class ChartDisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
     let layer: CAMetalLayer
-    private let core: ChartRenderCore
+    private let core: any DisplayLinkFrameSource
     private let link: CAMetalDisplayLink
     private let thread: Thread
 
@@ -221,7 +233,7 @@ final class ChartDisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate, @unche
     private struct LayerRef: @unchecked Sendable { weak var layer: CAMetalLayer?; var driver: ChartDisplayLinkDriver? }
     private static let owners = OSAllocatedUnfairLock(initialState: [LayerRef]())
 
-    init(core: ChartRenderCore, layer: CAMetalLayer, maximumFPS: Int) {
+    init(core: any DisplayLinkFrameSource, layer: CAMetalLayer, maximumFPS: Int) {
         self.core = core
         self.layer = layer
         link = CAMetalDisplayLink(metalLayer: layer)
@@ -352,7 +364,7 @@ final class ChartRenderCore: @unchecked Sendable {
         var grid: any MTLRenderPipelineState
     }
 
-    private enum Blend { case off, over, max }
+    enum Blend { case off, over, max, add, replace }
 
     private let inputs = OSAllocatedUnfairLock(initialState: RenderInputs())
     private let renderLock = NSLock()
@@ -401,6 +413,9 @@ final class ChartRenderCore: @unchecked Sendable {
     private var syncedBufferID: ObjectIdentifier?
     private var syncedBufferVersion: UInt64?
     private var usingCustomLine = false
+    private var motion = ChartBufferMotion()
+    /// The synced data must be shown as it is, without easing from the frame before.
+    private var jumps = false
     private var candles: [ChartCandle] = []
     private var line: [Double] = []
     private var base: Double = 0
@@ -408,6 +423,17 @@ final class ChartRenderCore: @unchecked Sendable {
     private var lineRanges = RangeIndex()
     private var volumeRanges = RangeIndex()
     private var grid: (key: GridKey, lines: [GridLineInstance])?
+    /// Created with the first custom effect.
+    private(set) var shaderPasses: ChartShaderPasses?
+    /// Exists only while the heatmap effect is on and has a history.
+    private var heatmap: HeatmapLayer?
+    var heatmapPipeline: HeatmapPipeline?
+    /// First candle whose time the heatmap layer hasn't seen.
+    private var heatmapDirty = 0
+
+    // Benchmarks: CPU timing of the last snapshot, and the GPU time of each command buffer.
+    private(set) var offscreenTiming = Timing()
+    var offscreenGPUTime: (@Sendable (Double) -> Void)?
 
     init(
         useInMemoryShaderCache: Bool = true,
@@ -419,6 +445,13 @@ final class ChartRenderCore: @unchecked Sendable {
             pipelineCacheDirectory: pipelineCacheDirectory,
             metallibURL: metallibURL
         )
+    }
+
+    deinit {
+        #if !targetEnvironment(simulator)
+        // The residency set holds the buffers and textures.
+        frameEvent?.keepAlive([queue, residencySet, pipelines, heatmapPipeline, shaderPasses, layerTexture, commandBuffer, allocators], until: frameNumber)
+        #endif
     }
 
     var isReady: Bool { pipelines != nil }
@@ -478,7 +511,7 @@ final class ChartRenderCore: @unchecked Sendable {
             guard allocators.count == Self.framesInFlight else { throw RendererError.setup("command allocators") }
 
             let tableDescriptor = MTL4ArgumentTableDescriptor()
-            tableDescriptor.maxBufferBindCount = 6
+            tableDescriptor.maxBufferBindCount = 13 // 0...5 chart, 8...12 heatmap
             argumentTable = try device.makeArgumentTable(descriptor: tableDescriptor)
 
             let residencySet = try device.makeResidencySet(descriptor: MTLResidencySetDescriptor())
@@ -488,14 +521,18 @@ final class ChartRenderCore: @unchecked Sendable {
             self.commandBuffer = commandBuffer
             #endif
             let tPipe0 = CACurrentMediaTime()
-            let (builtPipelines, archiveHit, archivePath) = try makePipelines(
+            let (states, archiveHit, archivePath) = try Self.makePipelines(
+                Self.pipelineSpecs,
                 device: device,
                 library: loaded.library,
                 fingerprint: loaded.fingerprint,
                 cacheDirectory: pipelineCacheDirectory
             )
             let pipeMs = (CACurrentMediaTime() - tPipe0) * 1000.0
-            pipelines = builtPipelines
+            pipelines = Pipelines(candle: states[0], volume: states[1], fill: states[2], line: states[3],
+                                  composite: states[4], grid: states[5])
+            heatmapPipeline = HeatmapPipeline(device: device, cacheDirectory: pipelineCacheDirectory, metallibURL: metallibURL,
+                                              useInMemoryCache: useInMemoryShaderCache)
             shaderDiagnostics = ChartShaderDiagnostics(
                 source: loaded.source,
                 libraryLoadMs: libMs,
@@ -510,12 +547,24 @@ final class ChartRenderCore: @unchecked Sendable {
         }
     }
 
-    private func makePipelines(
+    /// In the order of the fields of Pipelines.
+    private static let pipelineSpecs = [
+        PipelineSpec("candles", "candle_vertex", "candle_fragment", .over, .off),
+        PipelineSpec("volume", "volume_vertex", "candle_fragment", .over, .off),
+        PipelineSpec("fill", "fill_vertex", "fill_fragment", .over, .off),
+        PipelineSpec("line", "line_vertex", "line_fragment", .off, .max),
+        PipelineSpec("composite", "composite_vertex", "composite_fragment", .over, .off),
+        PipelineSpec("grid", "grid_vertex", "grid_fragment", .over, .off),
+    ]
+
+    /// Builds one pipeline per spec, through the on-disk archive for this fingerprint. Shared with DepthRenderCore.
+    static func makePipelines(
+        _ specs: [PipelineSpec],
         device: any MTLDevice,
         library: any MTLLibrary,
         fingerprint: String,
         cacheDirectory: URL?
-    ) throws -> (Pipelines, Bool, String?) {
+    ) throws -> ([any MTLRenderPipelineState], Bool, String?) {
         let archiveURL = cacheDirectory.map {
             ShaderLibrary.pipelineArchiveURL(
                 directory: $0,
@@ -557,7 +606,7 @@ final class ChartRenderCore: @unchecked Sendable {
             }
             // Simulator: the line pass renders only into the layer texture (attachment 0), and every
             // other pipeline uses attachment 0 only. Device keeps attachment 1 as the tile-memory layer.
-            let attachments: [(MTLPixelFormat, Blend)] = name == "line"
+            let attachments: [(MTLPixelFormat, Blend)] = blend0 == .off
                 ? [(Self.layerFormat, blend1)]
                 : [(Self.pixelFormat, blend0)]
             for (i, (format, blend)) in attachments.enumerated() {
@@ -576,6 +625,14 @@ final class ChartRenderCore: @unchecked Sendable {
                     a.isBlendingEnabled = true
                     a.rgbBlendOperation = .max
                     a.alphaBlendOperation = .max
+                case .add:
+                    a.isBlendingEnabled = true
+                    a.sourceRGBBlendFactor = .one
+                    a.sourceAlphaBlendFactor = .one
+                    a.destinationRGBBlendFactor = .one
+                    a.destinationAlphaBlendFactor = .one
+                case .replace:
+                    break
                 }
             }
             if shouldSerialize, let binaryArchive {
@@ -583,13 +640,7 @@ final class ChartRenderCore: @unchecked Sendable {
             }
             return try device.makeRenderPipelineState(descriptor: d)
         }
-        let result = Pipelines(
-            candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
-            volume: try make("volume", "volume_vertex", "candle_fragment", .over, .off),
-            fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
-            line: try make("line", "line_vertex", "line_fragment", .off, .max),
-            composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
-            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+        let result = try specs.map { try make($0.name, $0.vertex, $0.fragment, $0.blend0, $0.blend1) }
         if shouldSerialize, let binaryArchive, let archiveURL {
             let dir = archiveURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -671,17 +722,19 @@ final class ChartRenderCore: @unchecked Sendable {
                     a.blendingState = .enabled
                     a.rgbBlendOperation = .max
                     a.alphaBlendOperation = .max
+                case .add:
+                    a.blendingState = .enabled
+                    a.sourceRGBBlendFactor = .one
+                    a.sourceAlphaBlendFactor = .one
+                    a.destinationRGBBlendFactor = .one
+                    a.destinationAlphaBlendFactor = .one
+                case .replace:
+                    break
                 }
             }
             return try compiler.makeRenderPipelineState(descriptor: d, compilerTaskOptions: taskOptions)
         }
-        let result = Pipelines(
-            candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
-            volume: try make("volume", "volume_vertex", "candle_fragment", .over, .off),
-            fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
-            line: try make("line", "line_vertex", "line_fragment", .off, .max),
-            composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
-            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+        let result = try specs.map { try make($0.name, $0.vertex, $0.fragment, $0.blend0, $0.blend1) }
         if let serializer, let archiveURL {
             let dir = archiveURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -753,15 +806,8 @@ final class ChartRenderCore: @unchecked Sendable {
         let state = inputs.withLock { $0 }
         guard render(to: texture, state: state, scale: scale, time: time, drawable: nil, animated: animated, timing: &timing, presentHook: nil),
               frameNumber == target, frameEvent.wait(untilSignaledValue: target, timeoutMS: 10_000) else { return nil }
-
-        let bytesPerRow = width * 4
-        var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
-        texture.getBytes(&bytes, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
-                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        offscreenTiming = timing
+        return Self.image(from: texture)
     }
 
     // MARK: Data upload
@@ -783,12 +829,16 @@ final class ChartRenderCore: @unchecked Sendable {
                 syncedBufferID = bufferID
                 candleStart = candles.count
             }
+            if motion.adopt(buffer.motion, synced: syncedBufferVersion ?? 0) { jumps = true }
         } else {
+            motion = ChartBufferMotion()
             syncedBufferID = nil
             syncedBufferVersion = nil
             candleStart = Self.firstDifference(candles, state.candles)
             candles = state.candles
         }
+
+        heatmapDirty = min(heatmapDirty, candleStart)
 
         let lineStart: Int
         if let customLine = state.lineValues {
@@ -917,6 +967,8 @@ final class ChartRenderCore: @unchecked Sendable {
         var gridOffset: Int
         var hasPriceLine: Bool
         var drawFill: Bool
+        /// Set only when there are custom effects.
+        var price: ChartShaderPrice?
     }
 
     struct Timing {
@@ -984,14 +1036,23 @@ final class ChartRenderCore: @unchecked Sendable {
         } else {
             lastCameraTime = nil
         }
+        if jumps {
+            jumps = false
+            priceCamera.reset()
+            for i in animator.reset() { for s in 0..<Self.framesInFlight { candleDirty[s] = min(candleDirty[s], i); lineDirty[s] = min(lineDirty[s], i) } }
+        }
         let targetRange = range
         let manualRange = state.viewport.manualPriceRange.map { (min: $0.lowerBound, max: $0.upperBound) }
         let shownRange = priceCamera.update(
             target: targetRange,
             manualRange: manualRange,
             key: .init(visibleCount: state.viewport.visibleCount, rightEdge: state.viewport.rightEdge, series: series,
-                       candles: candles.count, line: line.count),
-            dt: cameraDt, smoothing: effects.isEnabled("live") ? Double(effects.float("live", "axisSmoothing")) : 0, animate: animate)
+                       // Playback may pass many candles in a frame; that is no new data set.
+                       candles: motion.isPlayback ? 0 : candles.count, line: motion.isPlayback ? 0 : line.count),
+            dt: cameraDt,
+            smoothing: effects.isEnabled("live")
+                ? motion.axisSmoothing(Double(effects.float("live", "axisSmoothing")), visibleCount: state.viewport.visibleCount) : 0,
+            animate: animate)
         let candleRange = showCandles ? first..<max(first, min(candles.count, last)) : 0..<0
         // One extra point on each side so the line runs off the edges.
         let lineFirst = max(0, first - 1)
@@ -1013,7 +1074,7 @@ final class ChartRenderCore: @unchecked Sendable {
 
         // The forming candle eases toward its target; everything else is drawn as uploaded.
         let live = effects.isEnabled("live")
-        let smoothing = Double(effects.float("live", "smoothing"))
+        let smoothing = motion.candleSmoothing(Double(effects.float("live", "smoothing")))
         if live && animate && !candles.isEmpty {
             let now = CACurrentMediaTime()
             let dt = lastAnimationTime.map { min(max(now - $0, 0), 0.1) } ?? 0
@@ -1054,6 +1115,19 @@ final class ChartRenderCore: @unchecked Sendable {
             } else if line.count >= 2 {
                 lastValue = line[line.count - 1]
                 lastIsUp = line[line.count - 1] >= line[line.count - 2]
+            }
+        }
+
+        // What custom effects know about the newest price: the drawn values, so an effect moves with the easing candle.
+        var price: ChartShaderPrice?
+        if !state.shaders.isEmpty {
+            if state.lineValues == nil, let i = candles.indices.last {
+                let drawn = live && animate ? animator.displayed[i] : nil
+                price = ChartShaderPrice(open: drawn?.x ?? candles[i].open, close: drawn?.w ?? candles[i].close,
+                                         index: i, lo: lo, hi: hi, range: shownRange)
+            } else if line.count >= 2 {
+                price = ChartShaderPrice(open: line[line.count - 2], close: line[line.count - 1],
+                                         index: line.count - 1, lo: lo, hi: hi, range: shownRange)
             }
         }
 
@@ -1145,11 +1219,35 @@ final class ChartRenderCore: @unchecked Sendable {
         labelState.axisMax = shownRange.max
         state.liveState?.set(labelState)
 
+        prepareHeatmap(state, slot: slot, animate: animate, camera: .init(lo: lo, hi: hi, candles: visibleCandleRange, minPrice: shownRange.min,
+                                                        maxPrice: shownRange.max, base: base, size: viewportSize))
+
         return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line, volumeBuffer: data.volume,
                      candleRange: candleRange, lineRange: lineRange, volumeRange: volumeRange,
                      gridCount: slotGridCount[slot], gridOffset: gridOffset, hasPriceLine: hasPriceLine,
-                     drawFill: lineUniforms.fillTopAlpha > 0.001)
+                     drawFill: lineUniforms.fillTopAlpha > 0.001, price: price)
     }
+
+    /// Creates the heatmap layer when the effect is on, and drops it once the GPU is done after it was switched off.
+    private func prepareHeatmap(_ state: RenderInputs, slot: Int, animate: Bool, camera: HeatmapLayer.Camera) {
+        guard let history = state.orderBook, state.effects.isEnabled("heatmap"), let device else {
+            if let layer = heatmap, layer.retire(frame: frameNumber) { heatmap = nil }
+            return
+        }
+        // On screen the chart goes on without the heatmap for the few frames its first pipeline takes.
+        guard let pipeline = heatmapPipeline?.get(wait: !animate) else { return }
+        if heatmap == nil {
+            heatmap = HeatmapLayer(device: device) { [unowned self] in swapResidency(old: $0, new: $1) }
+            heatmapDirty = 0
+        }
+        heatmap?.prepare(history: history, candles: candles, candlesDirtyFrom: heatmapDirty, camera: camera,
+                         motion: motion, pipeline: pipeline, effects: state.effects, slot: slot, frame: frameNumber)
+        heatmapDirty = Int.max
+    }
+
+    // For tests: whether the renderer holds no heatmap memory, and how many draws the last frame used.
+    var heatmapIsIdle: Bool { heatmap == nil }
+    var heatmapDrawCount: Int { heatmap?.draws.count ?? 0 }
 
     /// Records the frame's draws through API-neutral closures, shared by the Metal 4 and simulator paths.
     /// draw takes (primitive, vertexStart, vertexCount, instanceCount, baseInstance).
@@ -1226,6 +1324,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let bg = state.style.background
         let clear = MTLClearColor(red: bg.x, green: bg.y, blue: bg.z, alpha: bg.w)
         let viewport = MTLViewport(originX: 0, originY: 0, width: size.width, height: size.height, znear: 0, zfar: 1)
+        let effectsPlan = planShaders(state: state, frame: frame, output: texture, scale: scale, time: time, slot: slot)
 
         #if targetEnvironment(simulator)
         guard let commandBuffer = queue.makeCommandBuffer() else { return false }
@@ -1253,7 +1352,7 @@ final class ChartRenderCore: @unchecked Sendable {
 
         // Pass 2: grid, fill, volume, candles, price line on the drawable, then composite the line layer.
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].texture = effectsPlan?.chartTarget ?? texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = clear
@@ -1271,11 +1370,23 @@ final class ChartRenderCore: @unchecked Sendable {
                 encoder.setVertexBuffer(frame.volumeBuffer, offset: 0, index: 5)
                 encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
             }
+            for d in frame == nil ? [] : heatmap?.draws ?? [] {
+                encoder.setRenderPipelineState(d.pipeline)
+                encoder.setVertexBuffer(d.uniforms, offset: 0, index: 8)
+                encoder.setVertexBuffer(d.uniforms, offset: d.uniformsOffset, index: 9)
+                encoder.setVertexBuffer(d.headers, offset: 0, index: 11)
+                encoder.setVertexBuffer(d.times, offset: 0, index: 12)
+                encoder.setFragmentBuffer(d.uniforms, offset: 0, index: 8)
+                encoder.setFragmentBuffer(d.uniforms, offset: d.uniformsOffset, index: 9)
+                encoder.setFragmentBuffer(d.headers, offset: d.cellsOffset, index: 10)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: d.instanceCount, baseInstance: d.baseInstance)
+            }
             encodeDraws(frame, pipelines: pipelines, drawsLineLayer: false,
                         setPipeline: { encoder.setRenderPipelineState($0) },
                         draw: { encoder.drawPrimitives(type: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
             encoder.endEncoding()
         }
+        if let effectsPlan { shaderPasses?.encodeRemainingPasses(effectsPlan, commandBuffer: commandBuffer) }
         if let drawable {
             presentHook?()
             commandBuffer.present(drawable)
@@ -1293,7 +1404,7 @@ final class ChartRenderCore: @unchecked Sendable {
         commandBuffer.beginCommandBuffer(allocator: allocator)
 
         let pass = MTL4RenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].texture = effectsPlan?.chartTarget ?? texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = clear
@@ -1315,17 +1426,32 @@ final class ChartRenderCore: @unchecked Sendable {
                 argumentTable.setAddress(frame.volumeBuffer?.gpuAddress ?? address, index: 5)
                 encoder.setArgumentTable(argumentTable, stages: [.vertex, .fragment])
             }
+            for d in frame == nil ? [] : heatmap?.draws ?? [] {
+                encoder.setRenderPipelineState(d.pipeline)
+                argumentTable.setAddress(d.uniforms.gpuAddress, index: 8)
+                argumentTable.setAddress(d.uniforms.gpuAddress + UInt64(d.uniformsOffset), index: 9)
+                argumentTable.setAddress(d.headers.gpuAddress + UInt64(d.cellsOffset), index: 10)
+                argumentTable.setAddress(d.headers.gpuAddress, index: 11)
+                argumentTable.setAddress(d.times.gpuAddress, index: 12)
+                encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: d.instanceCount, baseInstance: d.baseInstance)
+            }
             encodeDraws(frame, pipelines: pipelines,
                         setPipeline: { encoder.setRenderPipelineState($0) },
                         draw: { encoder.drawPrimitives(primitiveType: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
+            if let effectsPlan { shaderPasses?.finishChartPass(effectsPlan, encoder: encoder) }
             encoder.endEncoding()
         }
+        if let effectsPlan { shaderPasses?.encodeRemainingPasses(effectsPlan, commandBuffer: commandBuffer, lineLayer: layer) }
         commandBuffer.endCommandBuffer()
 
         if let drawable { queue.waitForDrawable(drawable) }
-        if perfOn {
+        if perfOn || offscreenGPUTime != nil {
             let options = MTL4CommitOptions()
-            options.addFeedbackHandler { feedback in recorder.gpu(feedback.gpuEndTime - feedback.gpuStartTime) }
+            let probe = offscreenGPUTime
+            options.addFeedbackHandler { feedback in
+                if perfOn { recorder.gpu(feedback.gpuEndTime - feedback.gpuStartTime) }
+                probe?(feedback.gpuEndTime - feedback.gpuStartTime)
+            }
             queue.commit([commandBuffer], options: options)
         } else {
             queue.commit([commandBuffer])
@@ -1342,6 +1468,23 @@ final class ChartRenderCore: @unchecked Sendable {
             notifyFirstFrameIfNeeded()
         }
         return true
+    }
+
+    /// The custom effects to draw in this frame, or nil. Charts without any skip all of it.
+    private func planShaders(state: RenderInputs, frame: Frame?, output: any MTLTexture, scale: Float, time: Float, slot: Int) -> ChartShaderPasses.Plan? {
+        guard !state.shaders.isEmpty || shaderPasses != nil, let device, let queue, let frameEvent else { return nil }
+        if shaderPasses == nil {
+            #if targetEnvironment(simulator)
+            _ = queue
+            shaderPasses = ChartShaderPasses(device: device, slots: Self.framesInFlight)
+            #else
+            shaderPasses = ChartShaderPasses(device: device, slots: Self.framesInFlight, addResidencySet: { queue.addResidencySet($0) })
+            #endif
+        }
+        let input = ChartShaderInput(size: SIMD2(Float(output.width), Float(output.height)), scale: scale, time: time,
+                                     background: SIMD4<Float>(state.style.background), price: frame?.price)
+        return shaderPasses?.plan(shaders: state.shaders, version: state.shaderVersion, effects: state.effects, input: input,
+                                  output: output, slot: slot, frame: frameNumber + 1, completed: frameEvent.signaledValue)
     }
 
     private func notifyFirstFrameIfNeeded() {

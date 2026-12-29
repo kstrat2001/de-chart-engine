@@ -14,6 +14,12 @@ import Foundation
 ///   ]
 /// }
 /// ```
+///
+/// A preset with custom effects also has `"manifests"`, the definitions of those effects, so their values survive in an
+/// app that doesn't know them. It never contains shader source, and loading one never adds or runs code: a custom effect
+/// draws only if the app registered a `ChartShader` with the same id. An app's own manifest wins over the file's
+/// (`init(jsonData:manifests:)`), and a file can't redefine built-in effects. Apps on older engine versions ignore the
+/// extra key, so the format version is still 1.
 public struct ChartPreset: Sendable, Equatable, Codable, Identifiable {
     public static let formatName = "dechart.preset"
     public static let currentVersion = 1
@@ -40,8 +46,18 @@ public struct ChartPreset: Sendable, Equatable, Codable, Identifiable {
         case unsupportedVersion(Int)
     }
 
+    /// Loads a preset.
+    // Its own overload, not a default argument: apps pass `ChartPreset.init(jsonData:)` as a function.
     public init(jsonData: Data) throws {
-        let preset = try JSONDecoder().decode(ChartPreset.self, from: jsonData)
+        try self.init(jsonData: jsonData, manifests: [])
+    }
+
+    /// Loads a preset for an app with custom effects. With their manifests, their values are kept even if the file
+    /// doesn't define them, and are clamped to the app's ranges.
+    public init(jsonData: Data, manifests: [EffectManifest]) throws {
+        let decoder = JSONDecoder()
+        decoder.userInfo[Self.manifestsKey] = manifests
+        let preset = try decoder.decode(ChartPreset.self, from: jsonData)
         guard preset.format == Self.formatName else { throw PresetError.wrongFormat(preset.format) }
         guard (1...Self.currentVersion).contains(preset.version) else { throw PresetError.unsupportedVersion(preset.version) }
         self = preset
@@ -52,12 +68,47 @@ public struct ChartPreset: Sendable, Equatable, Codable, Identifiable {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         return try encoder.encode(self)
     }
+
+    private static let manifestsKey = CodingUserInfoKey(rawValue: "dechart.manifests")!
+
+    private enum CodingKeys: String, CodingKey {
+        case format, version, name, series, effects, manifests
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        format = try c.decode(String.self, forKey: .format)
+        version = try c.decode(Int.self, forKey: .version)
+        name = try c.decode(String.self, forKey: .name)
+        series = try c.decodeIfPresent(ChartSeries.self, forKey: .series)
+        let states = try c.decode([EffectState].self, forKey: .effects)
+        let known = (decoder.userInfo[Self.manifestsKey] as? [EffectManifest] ?? []).filter { EffectLibrary.manifest($0.id) == nil }
+        let stored = try c.decodeIfPresent([EffectManifest].self, forKey: .manifests) ?? []
+        for manifest in stored {
+            if let problem = manifest.problem {
+                throw DecodingError.dataCorruptedError(forKey: .manifests, in: c, debugDescription: "Effect \"\(manifest.id)\": \(problem)")
+            }
+        }
+        // The first manifest with an id is used: built-in, then the app's, then the file's.
+        effects = ChartEffects(states: states, manifests: EffectLibrary.builtIn + known + stored)
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(format, forKey: .format)
+        try c.encode(version, forKey: .version)
+        try c.encode(name, forKey: .name)
+        try c.encodeIfPresent(series, forKey: .series)
+        try c.encode(effects, forKey: .effects)
+        let custom = effects.manifests.filter { EffectLibrary.manifest($0.id) == nil }
+        if !custom.isEmpty { try c.encode(custom, forKey: .manifests) }
+    }
 }
 
 extension ChartPreset {
     private static func make(_ name: String, series: ChartSeries?, glowOn: Bool = true, gridOn: Bool = true, _ values: [String: [String: EffectValue]]) -> ChartPreset {
         let states = EffectLibrary.builtIn.map { manifest in
-            EffectState(id: manifest.id, enabled: manifest.id == "glow" ? glowOn : manifest.id == "grid" ? gridOn : true, values: values[manifest.id] ?? [:])
+            EffectState(id: manifest.id, enabled: manifest.id == "glow" ? glowOn : manifest.id == "grid" ? gridOn : manifest.enabledByDefault, values: values[manifest.id] ?? [:])
         }
         return ChartPreset(name: name, series: series, effects: ChartEffects(states: states))
     }

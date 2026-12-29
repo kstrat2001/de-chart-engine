@@ -18,6 +18,10 @@ targets:
     supportedDestinations: [macOS, iOS]
     sources:
       - path: App
+      # Copied as they are: the engine compiles them at runtime, not Xcode.
+      - path: Shaders
+        type: folder
+        buildPhase: resources
     dependencies:
       - package: DEChartEngine
       - package: DEMarketData

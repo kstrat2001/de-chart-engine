@@ -90,7 +90,7 @@ public enum EffectLibrary {
                    help: "Opacity of the dashed crosshair lines."),
         ])
 
-    public static let builtIn: [EffectManifest] = [line, glow, grid, live, volume, crosshair]
+    public static let builtIn: [EffectManifest] = [line, glow, grid, live, volume, crosshair, heatmap]
 
     public static func manifest(_ id: String) -> EffectManifest? {
         builtIn.first { $0.id == id }
@@ -112,7 +112,10 @@ public struct ChartEffects: Sendable, Equatable, Codable {
     public static let standard = ChartEffects(states: [])
 
     /// Builds settings from `states`, filling missing effects and values with defaults and clamping the rest.
+    /// If two manifests share an id, the first is used.
     public init(states: [EffectState], manifests: [EffectManifest] = EffectLibrary.builtIn) {
+        var ids: Set<String> = []
+        let manifests = manifests.filter { ids.insert($0.id).inserted }
         self.manifests = manifests
         self.states = manifests.map { manifest in
             let given = states.first { $0.id == manifest.id }
@@ -125,6 +128,29 @@ public struct ChartEffects: Sendable, Equatable, Codable {
             }
             return state
         }
+    }
+
+    /// The same settings with room for `custom` effects, such as a chart shader's. Effects that weren't there start at
+    /// their defaults. An effect that was there keeps its values, clamped to the new manifest; built-in ones don't change.
+    ///
+    /// ```swift
+    /// var effects = ChartPreset.neon.effects.adding(shaders.map(\.manifest))
+    /// effects.set(.float(0.6), "bloom", "intensity")
+    /// ```
+    public func adding(_ custom: [EffectManifest]) -> ChartEffects {
+        let custom = custom.filter { EffectLibrary.manifest($0.id) == nil }
+        guard !custom.isEmpty else { return self }
+        var merged = manifests.map { old in custom.first { $0.id == old.id } ?? old }
+        merged += custom.filter { new in !manifests.contains { $0.id == new.id } }
+        return ChartEffects(states: states, manifests: merged)
+    }
+
+    /// `adding`, for blending: effects of `other` that these settings don't know are switched off.
+    private func matching(_ other: ChartEffects) -> ChartEffects {
+        let missing = other.manifests.filter { m in !manifests.contains { $0.id == m.id } }
+        guard !missing.isEmpty else { return self }
+        let off = missing.map { EffectState(id: $0.id, enabled: false) }
+        return ChartEffects(states: states + off, manifests: manifests + missing)
     }
 
     public init(from decoder: any Decoder) throws {
@@ -166,20 +192,21 @@ public struct ChartEffects: Sendable, Equatable, Codable {
     }
 
     /// Linear blend between two settings, for animating presets. Toggles and enabled flags switch at the midpoint;
-    /// an effect fading in or out (glow, grid) is blended through zero strength so it doesn't pop.
+    /// an effect fading in or out that has a `strengthKey` (glow, grid) is blended through zero strength so it doesn't pop.
+    /// An effect only one side knows counts as switched off on the other.
     public static func interpolate(_ a: ChartEffects, _ b: ChartEffects, _ t: Float) -> ChartEffects {
         let t = min(max(t, 0), 1)
+        let a = a.matching(b), b = b.matching(a)
         var result = t < 0.5 ? a : b
-        var manifests = a.manifests
-        manifests += b.manifests.filter { m in !manifests.contains { $0.id == m.id } }
-        for manifest in manifests {
+        for manifest in a.manifests {
             let aOn = a.isEnabled(manifest.id), bOn = b.isEnabled(manifest.id)
             for parameter in manifest.parameters {
                 guard let va = a.value(manifest.id, parameter.key), let vb = b.value(manifest.id, parameter.key) else { continue }
                 var blended: EffectValue = t < 0.5 ? va : vb
                 switch (va, vb) {
                 case (.float(var x), .float(var y)):
-                    if manifest.toggleable && parameter.key == manifest.strengthKey {
+                    // Off on both sides stays as it is, or a blend would leave the strength at zero for good.
+                    if manifest.toggleable && parameter.key == manifest.strengthKey && (aOn || bOn) {
                         if !aOn { x = 0 }
                         if !bOn { y = 0 }
                     }
@@ -191,7 +218,7 @@ public struct ChartEffects: Sendable, Equatable, Codable {
                 }
                 result.set(blended, manifest.id, parameter.key)
             }
-            if manifest.toggleable { result.setEnabled(aOn || bOn, manifest.id) }
+            if manifest.toggleable, manifest.strengthKey != nil { result.setEnabled(aOn || bOn, manifest.id) }
         }
         return result
     }

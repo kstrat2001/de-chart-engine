@@ -21,6 +21,7 @@ final class ChartModel {
     /// Reference-backed candle buffer updated incrementally (only the changed tail) so live ticks
     /// never trigger a 5,000-candle copy-on-write clone.
     @ObservationIgnored let candleBuffer = ChartCandleBuffer(maxCandles: ChartModel.maxCandles)
+    let orderBook = OrderBookModel()
     /// Monotonically increasing revision published at most every 16 ms so ChartView updates without array copies.
     private(set) var candleVersion: UInt64 = 0
     private(set) var candleCount: Int = 0
@@ -78,6 +79,7 @@ final class ChartModel {
         let source = source
         let symbol = symbol
         let interval = interval
+        orderBook.restart(source: source, symbol: symbol, interval: interval, isLive: sourceKind == .live)
         streamTask = Task { [weak self] in
             var attempt = 0
             while !Task.isCancelled {

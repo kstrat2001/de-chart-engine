@@ -91,6 +91,12 @@ import Testing
         }
     }
 
+    /// Apps pass the initializer as a function, which a defaulted extra parameter would break.
+    @Test func presetsLoadThroughAFunctionReference() throws {
+        let files = try ChartPreset.builtIn.map { try $0.jsonData() }
+        #expect(try files.map(ChartPreset.init(jsonData:)) == ChartPreset.builtIn)
+    }
+
     @Test func interpolationBlendsAndFadesGlow() {
         let a = ChartPreset.minimal.effects   // glow off
         let b = ChartPreset.neon.effects
@@ -143,6 +149,16 @@ import Testing
         let mid = ChartEffects.interpolate(off, on, 0.5)
         #expect(mid.isEnabled("grid"))
         #expect(abs(mid.float("grid", "opacity") - on.float("grid", "opacity") / 2) < 1e-6)
+    }
+
+    /// Blending two looks that both have an effect off must not leave its strength at zero: switching it on would show nothing.
+    @Test func interpolationKeepsTheStrengthOfAnEffectThatIsOffOnBothSides() {
+        let a = ChartPreset.classic.effects, b = ChartPreset.minimal.effects // glow and heatmap off in both
+        for t: Float in [0, 0.5, 1] {
+            let blended = ChartEffects.interpolate(a, b, t)
+            #expect(!blended.isEnabled("glow") && blended.float("glow", "intensity") > 0)
+            #expect(!blended.isEnabled("heatmap") && blended.float("heatmap", "opacity") > 0)
+        }
     }
 
     @Test func seriesEncodesAsNames() throws {

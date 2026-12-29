@@ -15,9 +15,13 @@ public struct HyperliquidSource: MarketDataSource {
     public let historyCount: Int
     /// Update the forming candle from the trades stream between candle messages (see `LiveCandleBuilder`).
     public let usesTrades: Bool
+    /// Rounds book prices to 2...5 significant figures. The book always has 20 levels a side, so coarser prices reach
+    /// further from the middle. `nil` keeps the exchange's own price step.
+    public let bookSignificantFigures: Int?
 
     public init(baseURL: URL = HyperliquidSource.mainnet, session: URLSession = .shared, historyCount: Int = 500, usesTrades: Bool = true,
-                livenessTimeout: TimeInterval = 75) {
+                livenessTimeout: TimeInterval = 75, bookSignificantFigures: Int? = nil) {
+        self.bookSignificantFigures = bookSignificantFigures
         self.baseURL = baseURL
         self.session = session
         self.historyCount = historyCount
@@ -114,7 +118,9 @@ public struct HyperliquidSource: MarketDataSource {
 
     public func book(_ symbol: MarketSymbol) -> AsyncThrowingStream<BookUpdate, Error> {
         stream { continuation in
-            try await subscribe(["type": "l2Book", "coin": symbol.id]) { message in
+            var subscription: [String: any Sendable] = ["type": "l2Book", "coin": symbol.id]
+            if let figures = bookSignificantFigures { subscription["nSigFigs"] = figures }
+            try await subscribe(subscription) { message in
                 if case .book(let update) = message { continuation.yield(update) }
             }
         }
@@ -149,7 +155,7 @@ public struct HyperliquidSource: MarketDataSource {
     /// Pings every 30 s; if nothing (not even a pong) arrives for livenessTimeout seconds, the connection is
     /// treated as dead and an error ends it so the caller reconnects.
     /// TODO: share one connection across subscriptions and reconnect with backoff.
-    func subscribe(_ subscription: [String: String], livenessTimeout: TimeInterval = 75,
+    func subscribe(_ subscription: [String: any Sendable], livenessTimeout: TimeInterval = 75,
                    onMessage: (HyperliquidMessage) -> Void) async throws {
         guard let url = websocketURL else { throw HyperliquidError.invalidResponse }
         let socket = session.webSocketTask(with: url)

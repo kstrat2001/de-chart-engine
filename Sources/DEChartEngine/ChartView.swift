@@ -25,6 +25,10 @@ public struct ChartView: View {
     @State private var liveState = ChartLiveState()
     @State private var crosshairState = CrosshairState()
     private let externalViewport: Binding<ChartViewport>?
+    private var shaders: [ChartShader] = []
+    private var onShaderStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)?
+    /// Set through orderBook(_:).
+    var orderBookHistory: OrderBookHistory?
 
     /// Creates a chart whose pan/zoom state is kept inside the view.
     /// - Parameters:
@@ -119,6 +123,16 @@ public struct ChartView: View {
         self.externalViewport = viewport
     }
 
+    /// Adds custom effects, drawn over the finished chart in this order. Their values come from the chart's `effects`
+    /// (see `ChartEffects.adding`). `onStatusChange` reports when a shader is ready or why it can't be used.
+    /// Labels, the crosshair and other overlays are SwiftUI views above the chart, so effects don't change them.
+    public func chartShaders(_ shaders: [ChartShader], onStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)? = nil) -> ChartView {
+        var view = self
+        view.shaders = shaders
+        view.onShaderStatusChange = onStatusChange
+        return view
+    }
+
     private var viewport: ChartViewport {
         get { externalViewport?.wrappedValue ?? internalViewport }
         nonmutating set {
@@ -206,6 +220,16 @@ public struct ChartView: View {
                         )
                     }
                 }
+                .overlay {
+                    if let orderBookHistory, effects.isEnabled("heatmap") {
+                        OrderBookReadout(
+                            history: orderBookHistory, candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion, sampleCount: sampleCount,
+                            viewport: viewport, size: geo.size, effects: effects,
+                            showsPointer: style.showsCrosshair && effects.isEnabled("crosshair") && effects.bool("crosshair", "readout"),
+                            liveState: liveState, crosshairState: crosshairState
+                        )
+                    }
+                }
                 .overlay(alignment: .trailing) {
                     if style.showsPriceLabels {
                         Color.clear
@@ -254,12 +278,14 @@ public struct ChartView: View {
                 )
                 #endif
         }
+        .onChange(of: viewport.lostItsCandles, initial: true) { _, lost in if lost { viewport = viewport } }
     }
 
     private var content: ChartContent {
         ChartContent(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
-                     lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState,
-                     onFirstFramePresented: onFirstFramePresented, onRendererReady: onRendererReady)
+                     lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState, orderBook: orderBookHistory,
+                     onFirstFramePresented: onFirstFramePresented, onRendererReady: onRendererReady,
+                     shaders: shaders, onShaderStatusChange: onShaderStatusChange)
     }
 
     private func currentPriceRange() -> (min: Double, max: Double)? {
@@ -480,6 +506,7 @@ struct LastPriceLabel: View {
                 let c = s.isUp ? up : down
                 Text(state.text)
                     .font(.caption.monospacedDigit().weight(.semibold))
+                    .fixedSize() // one line, also with large text
                     .foregroundStyle(.white)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
@@ -512,8 +539,11 @@ struct ChartContent {
     var effects: ChartEffects
     var style: ChartStyle
     var liveState: ChartLiveState?
+    var orderBook: OrderBookHistory?
     var onFirstFramePresented: (@MainActor @Sendable () -> Void)?
     var onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)?
+    var shaders: [ChartShader] = []
+    var onShaderStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)?
 
     @MainActor func apply(to renderer: ChartRenderer, viewport: ChartViewport) {
         let recorder = ChartPerfMonitor.recorder
@@ -539,7 +569,10 @@ struct ChartContent {
         renderer.series = series
         renderer.effects = effects
         renderer.style = style
+        renderer.onShaderStatusChange = onShaderStatusChange
+        renderer.shaders = shaders
         if renderer.liveState !== liveState { renderer.liveState = liveState }
+        if renderer.orderBook !== orderBook { renderer.orderBook = orderBook }
         renderer.viewport = viewport
     }
 }
@@ -549,11 +582,11 @@ import AppKit
 
 /// A layer-backed view whose CAMetalLayer the renderer draws into from its display-link thread.
 final class ChartLayerView: NSView {
-    let renderer: ChartRenderer
+    let renderer: any ChartLayerRenderer
     var onScroll: ((CGFloat, CGFloat, CGFloat) -> Void)?
     private let metalLayer = CAMetalLayer()
 
-    init(renderer: ChartRenderer) {
+    init(renderer: any ChartLayerRenderer) {
         self.renderer = renderer
         super.init(frame: .zero)
         wantsLayer = true
@@ -647,12 +680,12 @@ import UIKit
 
 /// A view whose CAMetalLayer the renderer draws into from its display-link thread.
 final class ChartLayerView: UIView {
-    let renderer: ChartRenderer
+    let renderer: any ChartLayerRenderer
 
     override class var layerClass: AnyClass { CAMetalLayer.self }
     private var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
 
-    init(renderer: ChartRenderer) {
+    init(renderer: any ChartLayerRenderer) {
         self.renderer = renderer
         super.init(frame: .zero)
     }

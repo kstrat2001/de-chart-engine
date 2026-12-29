@@ -69,6 +69,9 @@ enum ShaderLibrary {
         "line_vertex", "line_fragment",
         "composite_vertex", "composite_fragment",
         "grid_vertex", "grid_fragment",
+        "depth_fill_vertex", "depth_line_vertex", "depth_line_fragment",
+        "depth_glow_vertex", "depth_glow_fragment", "depth_light_fragment",
+        "heatmap_vertex", "heatmap_fragment",
     ]
 
     /// Platform-specific precompiled metallib stem searched first in the bundle.
@@ -82,6 +85,20 @@ enum ShaderLibrary {
         #endif
     }
 
+    /// Chart.metal is compiled in parts, so a chart that starts doesn't wait for shaders it may never use.
+    /// A precompiled library holds all of them.
+    enum Part: String {
+        case chart, heatmap
+
+        /// Leaves the other part out.
+        var macro: String { self == .chart ? "DECHART_WITHOUT_HEATMAP" : "DECHART_ONLY_HEATMAP" }
+    }
+
+    private struct CacheKey: Hashable {
+        var device: UInt64
+        var part: Part
+    }
+
     private struct CachedLibrary: @unchecked Sendable {
         var library: any MTLLibrary
         var source: ShaderLoadSource
@@ -93,7 +110,7 @@ enum ShaderLibrary {
         var fingerprint: String
     }
 
-    private static let libraryCache = OSAllocatedUnfairLock(initialState: [UInt64: CachedLibrary]())
+    private static let libraryCache = OSAllocatedUnfairLock(initialState: [CacheKey: CachedLibrary]())
     private static let sourceCache = OSAllocatedUnfairLock(initialState: CachedSource?.none)
     private static let archiveFileLock = OSAllocatedUnfairLock()
 
@@ -105,12 +122,14 @@ enum ShaderLibrary {
     /// Loads the shader library for `device`.
     static func make(
         device: any MTLDevice,
+        part: Part = .chart,
         metallibURL: URL? = nil,
         bundle: Bundle = .module,
         useInMemoryCache: Bool = true
     ) throws -> LoadedLibrary {
+        let cacheKey = CacheKey(device: device.registryID, part: part)
         if useInMemoryCache && metallibURL == nil && bundle == .module {
-            if let cached = libraryCache.withLock({ $0[device.registryID] }) {
+            if let cached = libraryCache.withLock({ $0[cacheKey] }) {
                 return LoadedLibrary(
                     library: cached.library,
                     source: cached.source,
@@ -129,7 +148,7 @@ enum ShaderLibrary {
             if let lib = tryLoadPrecompiled(url: candidate, device: device) {
                 let fp = fingerprintForFile(url: candidate) ?? sourceFingerprint
                 if useInMemoryCache && metallibURL == nil && bundle == .module {
-                    libraryCache.withLock { $0[device.registryID] = CachedLibrary(library: lib, source: .precompiledMetallib, fingerprint: fp) }
+                    libraryCache.withLock { $0[cacheKey] = CachedLibrary(library: lib, source: .precompiledMetallib, fingerprint: fp) }
                 }
                 return LoadedLibrary(library: lib, source: .precompiledMetallib, fingerprint: fp, inMemoryCacheHit: false)
             }
@@ -144,20 +163,22 @@ enum ShaderLibrary {
         }
 
         let options = MTLCompileOptions()
+        var macros = [part.macro: NSNumber(value: 1)]
         #if targetEnvironment(simulator)
         // The simulator Metal compiler may lag; allow MSL 3.2 there only.
         options.languageVersion = .version3_2
         // DECHART_SIMULATOR switches the line layer to a stored texture + texture-sampling composite,
         // because the simulator cannot read render targets from fragment shaders.
-        options.preprocessorMacros = ["DECHART_ALLOW_MSL3": NSNumber(value: 1), "DECHART_SIMULATOR": NSNumber(value: 1)]
+        for name in ["DECHART_ALLOW_MSL3", "DECHART_SIMULATOR"] { macros[name] = NSNumber(value: 1) }
         #else
         options.languageVersion = .version4_0
         #endif
+        options.preprocessorMacros = macros
         options.mathMode = .fast
         let library = try device.makeLibrary(source: chartSource.source, options: options)
         if useInMemoryCache && metallibURL == nil && bundle == .module {
             libraryCache.withLock {
-                $0[device.registryID] = CachedLibrary(library: library, source: .runtimeSource, fingerprint: chartSource.fingerprint)
+                $0[cacheKey] = CachedLibrary(library: library, source: .runtimeSource, fingerprint: chartSource.fingerprint)
             }
         }
         return LoadedLibrary(library: library, source: .runtimeSource, fingerprint: chartSource.fingerprint, inMemoryCacheHit: false)

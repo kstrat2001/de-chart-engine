@@ -54,3 +54,41 @@ import Testing
         #expect(count == 0)
     }
 }
+
+@Suite struct ResamplingTests {
+    let btc = MarketSymbol("BTC")
+
+    @Test func recordedCandlesAggregateTheRecording() {
+        // Starts 20 minutes into an hour, so the first hour is a partial one.
+        let source = ReplaySource.synthetic(count: 200, seed: 7)
+        let minutes = source.recordings[btc]!.candles
+        let hours = source.recordedCandles(btc, interval: .h1)
+        #expect(hours.map(\.tradeCount).reduce(0, +) == minutes.map(\.tradeCount).reduce(0, +))
+        #expect(hours.first?.open == minutes.first?.open && hours.last?.close == minutes.last?.close)
+        for hour in hours {
+            #expect(hour.openTime.timeIntervalSince1970.truncatingRemainder(dividingBy: 3_600) == 0)
+            let inside = minutes.filter { $0.openTime >= hour.openTime && $0.openTime <= hour.closeTime }
+            #expect(hour.open == inside.first?.open && hour.close == inside.last?.close)
+            #expect(hour.high == inside.map(\.high).max() && hour.low == inside.map(\.low).min())
+            #expect(abs(hour.volume - inside.map(\.volume).reduce(0, +)) < 1e-9)
+        }
+        #expect(source.recordedCandles(btc, interval: .m1) == minutes)
+        #expect(source.recordedCandles(MarketSymbol("NOPE"), interval: .h1).isEmpty)
+    }
+
+    @Test func theStreamFormsLongCandlesFromTicks() async throws {
+        let source = ReplaySource.synthetic(count: 30, seed: 1, speed: 60_000, historyCount: 5, ticksPerCandle: 4)
+        var updates: [Candle] = []
+        for try await candle in source.candles(btc, interval: .m5) { updates.append(candle) }
+        var final: [Candle] = []
+        for u in updates {
+            if let last = final.last, last.openTime == u.openTime {
+                // One candle only grows: ticks of a minute replace each other instead of adding up.
+                #expect(u.high >= last.high && u.low <= last.low && u.volume >= last.volume && u.open == last.open)
+                final[final.count - 1] = u
+            } else { final.append(u) }
+        }
+        #expect(final == source.recordedCandles(btc, interval: .m5))
+        #expect(updates.count == 15 + 15 * 4)   // half of the recording as history, the rest in 4 ticks each
+    }
+}

@@ -17,7 +17,10 @@ enum SnapshotMode {
         renderer.series = look.series
         renderer.effects = look.effects
         renderer.style = look.style
+        renderer.orderBook = model.orderBook.history
         renderer.viewport = look.viewport
+        renderer.shaders = DemoShaders.all
+        await renderer.prepareShaders()
         guard let image = renderer.snapshot(width: 1600, height: 800) else {
             print("snapshot failed: \(renderer.setupError ?? "no image")")
             exit(1)
@@ -45,6 +48,9 @@ enum SnapshotMode {
         let renderer = ChartRenderer()
         renderer.candles = model.chartCandles
         renderer.style = look.style
+        renderer.shaders = DemoShaders.all
+        await renderer.prepareShaders()
+        renderer.orderBook = model.orderBook.history
         do {
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         } catch {

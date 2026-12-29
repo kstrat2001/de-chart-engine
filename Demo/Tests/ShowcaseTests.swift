@@ -9,10 +9,10 @@ import Testing
     private func look() -> LookModel { LookModel(launch: LaunchOptions(arguments: [])) }
 
     @Test func stepsPointAtRealPanelSections() {
-        let valid = Set(EffectLibrary.builtIn.map(\.id) + [EffectsPanel.topID])
+        let valid = Set((EffectLibrary.builtIn + DemoShaders.manifests).map(\.id) + [EffectsPanel.topID])
         for step in Showcase.steps {
             if let section = step.section { #expect(valid.contains(section), "\(step.caption): \(section)") }
-            if let preset = step.preset { #expect(ChartPreset.builtIn.contains { $0.name == preset }) }
+            if let preset = step.preset { #expect(DemoShaders.allPresets.contains { $0.name == preset }) }
         }
         #expect(Showcase.totalDuration > 60)
     }
@@ -36,7 +36,7 @@ import Testing
             if let section = look.focusSection, seen.last != section { seen.append(section) }
             t += 0.5
         }
-        #expect(Set(seen) == Set(["top", "grid", "live", "line", "glow"]))
+        #expect(Set(seen) == Set(["top", "grid", "live", "heatmap", "line", "glow", "bloom", "aurora", "crt"]))
         // Preset steps show the preset name in the panel; the rest read as custom.
         Showcase.apply(at: Showcase.steps.prefix { $0.caption != "Presets: Ember" }.reduce(0) { $0 + $1.duration } + 3, to: look)
         #expect(look.presetName == "Ember")

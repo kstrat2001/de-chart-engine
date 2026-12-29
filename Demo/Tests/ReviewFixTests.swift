@@ -46,6 +46,11 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
 @Suite struct ChartModelTests {
     private func wait(_ ms: Int) async { try? await Task.sleep(for: .milliseconds(ms)) }
 
+    /// Waits for a result instead of a time: a busy machine may need much longer than an idle one.
+    private func wait(until done: () -> Bool) async {
+        for _ in 0..<1_000 where !done() { await wait(10) }
+    }
+
     @Test func lateSymbolListFromThePreviousSourceIsIgnored() async {
         let live = FakeSource(name: "live", symbolsDelay: .milliseconds(300), symbols: [MarketSymbol("ETH"), MarketSymbol("SOL")])
         let replay = FakeSource(name: "replay", symbols: [MarketSymbol("BTC")])
@@ -73,7 +78,7 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
         let source = FakeSource(name: "replay", symbols: [MarketSymbol("BTC")], candles: data)
         let model = ChartModel(sourceKind: .replay, makeSource: { _ in source })
         model.start()
-        await wait(200)
+        await wait { model.lastPrice == 5_149.0 }
         #expect(model.candleCount == 5_000)
         #expect(model.candleBuffer.count == 5_000)
         #expect(model.candleVersion > 0)
@@ -87,7 +92,7 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
         let source = FakeSource(name: "replay", symbols: [MarketSymbol("BTC")], candles: data)
         let model = ChartModel(sourceKind: .replay, makeSource: { _ in source })
         model.start()
-        await wait(400)
+        await wait { model.chartCandles.last?.close == 90 }
         #expect(model.candles.map(\.openTime) == (0..<4).map { candle($0).openTime })
         #expect(model.candles[1].close == 111)
         #expect(model.candles[3].close == 90)
@@ -99,10 +104,11 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
         let source = FakeSource(name: "replay", symbols: [MarketSymbol("BTC")], candles: (0..<5).map { candle($0) })
         let model = ChartModel(sourceKind: .replay, makeSource: { _ in source })
         model.start()
-        await wait(300)
+        await wait { model.chartCandles.count == 5 }
         #expect(model.candles.count == 5)
         model.restart()
-        await wait(300)
+        #expect(model.chartCandles.isEmpty)
+        await wait { model.chartCandles.count == 5 }
         #expect(model.candles.count == 5)
         #expect(model.chartCandles.count == 5)
     }
@@ -119,11 +125,11 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
         look.load(custom)
         let ids = look.allPresets.map(\.id)
         #expect(Set(ids).count == ids.count)
-        #expect(look.allPresets.count == ChartPreset.builtIn.count)
+        #expect(look.allPresets.count == DemoShaders.allPresets.count)
         look.load(ChartPreset(name: "Mine", series: .line, effects: .standard))
-        #expect(look.allPresets.count == ChartPreset.builtIn.count + 1)
+        #expect(look.allPresets.count == DemoShaders.allPresets.count + 1)
         look.load(ChartPreset(name: "Mine", series: .candles, effects: .standard))
-        #expect(look.allPresets.count == ChartPreset.builtIn.count + 1)
+        #expect(look.allPresets.count == DemoShaders.allPresets.count + 1)
     }
 
     @Test func editedClearsThePresetName() {
@@ -154,8 +160,9 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
     @Test func firstPassStartsFromTheFirstStep() {
         let look = LookModel(launch: LaunchOptions(arguments: []))
         Showcase.apply(at: 0, to: look)
-        // Disabled effects get their strength zeroed by the blend, so compare what's drawn.
-        #expect(!look.effects.isEnabled("glow") && look.effects.float("glow", "intensity") == 0)
+        // An effect that is off on both sides of the blend keeps its strength, so switching it on later shows it.
+        #expect(!look.effects.isEnabled("glow"))
+        #expect(look.effects.float("glow", "intensity") == Showcase.steps[0].look.float("glow", "intensity"))
         #expect(!look.effects.isEnabled("grid"))
         for id in ["line", "glow", "grid", "live"] { #expect(look.effects.isEnabled(id) == Showcase.steps[0].look.isEnabled(id)) }
         #expect(look.series == Showcase.steps[0].series)
