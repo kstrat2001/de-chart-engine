@@ -33,6 +33,20 @@ extension ChartRenderCore: DisplayLinkFrameSource {
 }
 extension ChartRenderer: ChartLayerRenderer {}
 
+/// Never touched, only released.
+private struct HeldResources: @unchecked Sendable { var resources: [Any?] }
+
+extension MTLSharedEvent {
+    /// Keeps `resources` alive until the GPU has signaled `value`, without waiting for it. For a renderer that goes away
+    /// while its last frames still run: Metal 4 command buffers don't retain what they use, and a freed pipeline's memory
+    /// can hold another shader by the time the GPU gets to it.
+    func keepAlive(_ resources: [Any?], until value: UInt64) {
+        guard signaledValue < value else { return }
+        let held = HeldResources(resources: resources + [self])
+        notify(.shared(), atValue: value) { _, _ in withExtendedLifetime(held) {} }
+    }
+}
+
 /// One render pipeline: its shader functions and how it blends into the drawable (0) and the line layer (1).
 struct PipelineSpec: Sendable {
     var name: String
