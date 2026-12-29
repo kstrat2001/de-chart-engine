@@ -35,7 +35,8 @@ struct ContentView: View {
                 // Its own view, so chart data, effects and viewport changes don't re-evaluate this body.
                 VStack(spacing: 0) {
                     ChartPane(model: model, look: look, playback: playback)
-                    if look.showsDepth {
+                    // Playback has no order book.
+                    if look.showsDepth, !playback.isActive {
                         Divider()
                         DepthPane(model: model, look: look)
                     }
@@ -81,9 +82,9 @@ private struct ChartPane: View {
         ChartView(candleBuffer: model.candleBuffer, version: model.candleVersion, viewport: $look.viewport,
                   series: look.series, effects: look.effects, style: look.style,
                   title: "\(model.symbol.displayName) · \(model.interval.rawValue)")
-            .chartShaders(DemoShaders.all) { status in
-                look.shaderErrors = Dictionary(status.compactMap { s in s.error.map { (s.effectID, $0.description) } }, uniquingKeysWith: { a, _ in a })
-            }
+            .demoShaders(look)
+            .orderBook(model.orderBook.history)
+            .overlay(alignment: .bottomLeading) { if look.effects.isEnabled("heatmap") && !look.cleanCapture { orderBookNote } }
             .overlay(alignment: .bottomLeading) { caption }
             .overlay(alignment: .topTrailing) { hud }
     }
@@ -91,6 +92,15 @@ private struct ChartPane: View {
     @ViewBuilder
     private var hud: some View {
         if look.showsPerfHUD { ChartPerfHUD().padding(.top, 8).padding(.trailing, 64) }
+    }
+
+    private var orderBookNote: some View {
+        Text(model.orderBook.note(isLive: model.sourceKind == .live))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 12)
+            .padding(.bottom, 26) // above the time labels
+            .allowsHitTesting(false)
     }
 
     @ViewBuilder

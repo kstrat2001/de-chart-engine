@@ -17,6 +17,7 @@ enum SnapshotMode {
         renderer.series = look.series
         renderer.effects = look.effects
         renderer.style = look.style
+        renderer.orderBook = model.orderBook.history
         renderer.viewport = look.viewport
         renderer.shaders = DemoShaders.all
         await renderer.prepareShaders()
@@ -49,6 +50,7 @@ enum SnapshotMode {
         renderer.style = look.style
         renderer.shaders = DemoShaders.all
         await renderer.prepareShaders()
+        renderer.orderBook = model.orderBook.history
         do {
             try FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
         } catch {

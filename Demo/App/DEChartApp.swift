@@ -62,6 +62,7 @@ struct DEChartApp: App {
 ///     --replay                 synthetic replay data instead of Hyperliquid
 ///     --series candles|line|both
 ///     --preset <name>          one of the presets in the panel's menu
+///     --heatmap                start with the order book heatmap on
 ///     --effects                open the effects panel (the showcase slides it open by itself)
 ///     --no-panel               keep the panel closed during the showcase
 ///     --panel-section <id>     scroll the panel to a section: top or an effect id such as glow or aurora
@@ -79,6 +80,7 @@ struct LaunchOptions {
     var series: ChartSeries?
     var preset: ChartPreset?
     var showsEffects = false
+    var heatmap = false
     var showcase = false
     var clean = false
     var captions = false
@@ -112,6 +114,7 @@ struct LaunchOptions {
         }
         panelSection = value("--panel-section")
         showcase = arguments.contains("--showcase")
+        heatmap = arguments.contains("--heatmap")
         clean = arguments.contains("--clean")
         noPanel = arguments.contains("--no-panel")
         showsEffects = !noPanel && (arguments.contains("--effects") || panelSection != nil)
@@ -147,8 +150,9 @@ enum AppEnvironment {
 
     nonisolated static func makeSource(_ kind: DataSourceKind) -> any MarketDataSource {
         switch kind {
-        case .live: HyperliquidSource()
-        case .replay: ReplaySource.synthetic(count: 20_000, seed: 7, speed: 60, historyCount: 500, ticksPerCandle: 40)
+        // Four significant figures: 20 levels then span about 0.8% of the price instead of a few ticks.
+        case .live: HyperliquidSource(bookSignificantFigures: 4)
+        case .replay: ReplaySource.synthetic(count: 20_000, seed: 7, speed: 60, historyCount: 500, ticksPerCandle: 40, booksPerCandle: 10)
         }
     }
 }

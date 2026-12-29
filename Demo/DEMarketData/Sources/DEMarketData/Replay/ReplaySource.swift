@@ -24,14 +24,15 @@ public struct ReplaySource: MarketDataSource {
     /// Intermediate updates per paced candle: the candle forms tick by tick along a random walk that
     /// stays inside its high and low and ends at its close. 0 delivers each candle whole.
     public var ticksPerCandle: Int
-    /// What the candle streams delivered last, for the synthetic books.
-    let tape = ReplayTape()
+    /// Synthetic order books per candle (see `SyntheticBooks`) for recordings that have none. 0 leaves the book empty.
+    public var booksPerCandle: Int
 
-    public init(recordings: [MarketSymbol: Recording], speed: Double = 0, historyCount: Int = 0, ticksPerCandle: Int = 0) {
+    public init(recordings: [MarketSymbol: Recording], speed: Double = 0, historyCount: Int = 0, ticksPerCandle: Int = 0, booksPerCandle: Int = 0) {
         self.recordings = recordings
         self.speed = speed
         self.historyCount = historyCount
         self.ticksPerCandle = ticksPerCandle
+        self.booksPerCandle = booksPerCandle
     }
 
     public func symbols() async throws -> [MarketSymbol] {
@@ -43,13 +44,12 @@ public struct ReplaySource: MarketDataSource {
     public func candles(_ symbol: MarketSymbol, interval: Interval) -> AsyncThrowingStream<Candle, Error> {
         let candles = recordings[symbol]?.candles ?? []
         let ratio = Int(interval.seconds / Self.spacing(of: candles))
-        // As much history at every interval, as long as half of the recording is left to play.
-        let history = ratio > 1 ? min(historyCount * ratio, max(historyCount, candles.count / 2)) : historyCount
+        let history = history(of: candles, interval: interval)
         let recorded = ticksPerCandle > 0 && speed > 0
             ? Self.pacedWithTicks(candles, speed: speed, historyCount: history, ticks: ticksPerCandle)
             : Self.paced(candles, time: \.openTime, speed: speed, historyCount: history)
-        guard ratio > 1 else { return tape.following(recorded, symbol) }
-        let resampled = AsyncThrowingStream<Candle, Error> { continuation in
+        guard ratio > 1 else { return recorded }
+        return AsyncThrowingStream { continuation in
             let task = Task {
                 var resampler = CandleResampler(interval: interval)
                 for try await candle in recorded { continuation.yield(resampler.receive(candle)) }
@@ -57,7 +57,12 @@ public struct ReplaySource: MarketDataSource {
             }
             continuation.onTermination = { _ in task.cancel() }
         }
-        return tape.following(resampled, symbol)
+    }
+
+    /// Recorded candles to deliver at once: as much history at every interval, as long as half of the recording is left to play.
+    private func history(of candles: [Candle], interval: Interval) -> Int {
+        let ratio = Int(interval.seconds / Self.spacing(of: candles))
+        return ratio > 1 ? min(historyCount * ratio, max(historyCount, candles.count / 2)) : historyCount
     }
 
     /// Every recorded candle at `interval`, without pacing.
@@ -82,6 +87,9 @@ public struct ReplaySource: MarketDataSource {
     static func pacedWithTicks(_ candles: [Candle], speed: Double, historyCount: Int, ticks: Int) -> AsyncThrowingStream<Candle, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                // Paced against deadlines, so late wake-ups don't add up and the book stays in step with the candles.
+                let clock = ContinuousClock()
+                var due = clock.now
                 for (i, candle) in candles.enumerated() {
                     if i < historyCount || i == 0 {
                         continuation.yield(candle)
@@ -90,7 +98,8 @@ public struct ReplaySource: MarketDataSource {
                     let slot = candle.openTime.timeIntervalSince(candles[i - 1].openTime) / speed
                     let path = intraCandlePath(candle, steps: ticks, seed: UInt64(truncatingIfNeeded: i))
                     for partial in partialCandles(candle, along: path) {
-                        do { try await Task.sleep(for: .seconds(slot / Double(ticks))) } catch { continuation.finish(); return }
+                        due += .seconds(slot / Double(ticks))
+                        do { try await clock.sleep(until: due) } catch { continuation.finish(); return }
                         continuation.yield(partial)
                     }
                 }
@@ -130,8 +139,21 @@ public struct ReplaySource: MarketDataSource {
     }
 
     public func book(_ symbol: MarketSymbol) -> AsyncThrowingStream<BookUpdate, Error> {
-        guard let books = recordings[symbol]?.books, !books.isEmpty else { return syntheticBooks(symbol) }
-        return Self.paced(books, time: \.time, speed: speed, historyCount: 0)
+        book(symbol, candlesFrom: historyCount)
+    }
+
+    /// The book in step with `candles(symbol, interval:)`, which gives more history at a longer interval.
+    public func book(_ symbol: MarketSymbol, interval: Interval) -> AsyncThrowingStream<BookUpdate, Error> {
+        let candles = recordings[symbol]?.candles ?? []
+        return book(symbol, candlesFrom: history(of: candles, interval: interval), stride: max(Int(interval.seconds / Self.spacing(of: candles)), 1))
+    }
+
+    private func book(_ symbol: MarketSymbol, candlesFrom history: Int, stride: Int = 1) -> AsyncThrowingStream<BookUpdate, Error> {
+        let recording = recordings[symbol] ?? Recording()
+        guard recording.books.isEmpty, booksPerCandle > 0 else {
+            return Self.paced(recording.books, time: \.time, speed: speed, historyCount: 0)
+        }
+        return syntheticBook(recording.candles, history: history, stride: stride)
     }
 
     static func paced<T: Sendable>(_ items: [T], time: KeyPath<T, Date> & Sendable, speed: Double, historyCount: Int) -> AsyncThrowingStream<T, Error> {
@@ -165,7 +187,8 @@ extension ReplaySource {
         seed: UInt64 = 42,
         speed: Double = 0,
         historyCount: Int = 0,
-        ticksPerCandle: Int = 0
+        ticksPerCandle: Int = 0,
+        booksPerCandle: Int = 0
     ) -> ReplaySource {
         var rng = SplitMix64(seed: seed)
         var recordings: [MarketSymbol: Recording] = [:]
@@ -193,7 +216,7 @@ extension ReplaySource {
             }
             recordings[symbol] = Recording(candles: candles, trades: trades)
         }
-        return ReplaySource(recordings: recordings, speed: speed, historyCount: historyCount, ticksPerCandle: ticksPerCandle)
+        return ReplaySource(recordings: recordings, speed: speed, historyCount: historyCount, ticksPerCandle: ticksPerCandle, booksPerCandle: booksPerCandle)
     }
 }
 

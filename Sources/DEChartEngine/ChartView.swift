@@ -27,6 +27,8 @@ public struct ChartView: View {
     private let externalViewport: Binding<ChartViewport>?
     private var shaders: [ChartShader] = []
     private var onShaderStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)?
+    /// Set through orderBook(_:).
+    var orderBookHistory: OrderBookHistory?
 
     /// Creates a chart whose pan/zoom state is kept inside the view.
     /// - Parameters:
@@ -218,6 +220,16 @@ public struct ChartView: View {
                         )
                     }
                 }
+                .overlay {
+                    if let orderBookHistory, effects.isEnabled("heatmap") {
+                        OrderBookReadout(
+                            history: orderBookHistory, candles: candles, candleBuffer: candleBuffer, sampleCount: sampleCount,
+                            viewport: viewport, size: geo.size, effects: effects,
+                            showsPointer: style.showsCrosshair && effects.isEnabled("crosshair") && effects.bool("crosshair", "readout"),
+                            liveState: liveState, crosshairState: crosshairState
+                        )
+                    }
+                }
                 .overlay(alignment: .trailing) {
                     if style.showsPriceLabels {
                         Color.clear
@@ -270,7 +282,7 @@ public struct ChartView: View {
 
     private var content: ChartContent {
         ChartContent(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
-                     lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState,
+                     lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState, orderBook: orderBookHistory,
                      onFirstFramePresented: onFirstFramePresented, onRendererReady: onRendererReady,
                      shaders: shaders, onShaderStatusChange: onShaderStatusChange)
     }
@@ -525,6 +537,7 @@ struct ChartContent {
     var effects: ChartEffects
     var style: ChartStyle
     var liveState: ChartLiveState?
+    var orderBook: OrderBookHistory?
     var onFirstFramePresented: (@MainActor @Sendable () -> Void)?
     var onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)?
     var shaders: [ChartShader] = []
@@ -557,6 +570,7 @@ struct ChartContent {
         renderer.onShaderStatusChange = onShaderStatusChange
         renderer.shaders = shaders
         if renderer.liveState !== liveState { renderer.liveState = liveState }
+        if renderer.orderBook !== orderBook { renderer.orderBook = orderBook }
         renderer.viewport = viewport
     }
 }

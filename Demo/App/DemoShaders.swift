@@ -68,3 +68,12 @@ enum DemoShaders {
         return shader
     }
 }
+
+extension ChartView {
+    /// The demo's effects, with their errors shown in the panel.
+    func demoShaders(_ look: LookModel) -> ChartView {
+        chartShaders(DemoShaders.all) { status in
+            look.shaderErrors = Dictionary(status.compactMap { s in s.error.map { (s.effectID, $0.description) } }, uniquingKeysWith: { a, _ in a })
+        }
+    }
+}

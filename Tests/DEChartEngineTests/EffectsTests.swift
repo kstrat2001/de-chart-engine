@@ -145,6 +145,16 @@ import Testing
         #expect(abs(mid.float("grid", "opacity") - on.float("grid", "opacity") / 2) < 1e-6)
     }
 
+    /// Blending two looks that both have an effect off must not leave its strength at zero: switching it on would show nothing.
+    @Test func interpolationKeepsTheStrengthOfAnEffectThatIsOffOnBothSides() {
+        let a = ChartPreset.classic.effects, b = ChartPreset.minimal.effects // glow and heatmap off in both
+        for t: Float in [0, 0.5, 1] {
+            let blended = ChartEffects.interpolate(a, b, t)
+            #expect(!blended.isEnabled("glow") && blended.float("glow", "intensity") > 0)
+            #expect(!blended.isEnabled("heatmap") && blended.float("heatmap", "opacity") > 0)
+        }
+    }
+
     @Test func seriesEncodesAsNames() throws {
         let data = try JSONEncoder().encode(ChartSeries.candlesAndLine)
         #expect(String(decoding: data, as: UTF8.self) == #"["candles","line"]"#)

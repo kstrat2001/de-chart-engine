@@ -407,3 +407,150 @@ fragment float4 composite_fragment(CompositeOut in [[stage_in]], float4 layer [[
     return layer;
 }
 #endif
+
+// MARK: Order book heatmap (one quad per column: a snapshot, or the maximum over several)
+
+// Layouts must match HeatmapUniforms and HeatmapDrawUniforms (HeatmapLayer.swift) and OrderBookColumn
+// (OrderBookSegment.swift).
+
+struct HeatmapUniforms {
+    float4 bidColor;
+    float4 askColor;
+    float4 wallColor;
+    float opacity;
+    float gain;
+    float contrast;
+    float codeLow;
+    float codeScale;
+    float slotMs;
+    uint candleCount;
+    uint _pad;
+};
+
+struct HeatmapDrawUniforms {
+    long startMs;
+    uint firstHeader;
+    uint count;
+    uint endMs;
+    uint candleLow;
+    uint candleHigh;
+    int referenceBucket;
+    float referencePrice;
+    float bucketSize;
+    float bucketsPerPixel;
+    uint _pad;
+};
+
+struct HeatmapColumn {
+    uint offset;
+    int low;
+    uint rows;
+    uint startMs;
+};
+
+constant int HEATMAP_PRICE_LEVELS = 6;
+
+// Candle index plus the fraction of its slot for a time. Times in missing candles have no slot and
+// collapse onto the edge of the last one, as do times before the first and after the newest candle.
+static inline float heatmapPosition(long t, constant ChartUniforms &u, constant HeatmapUniforms &h,
+                                    constant HeatmapDrawUniforms &d, const device long *times)
+{
+    uint lo = d.candleLow, hi = d.candleHigh;
+    while (lo + 1 < hi) {
+        uint mid = (lo + hi) / 2;
+        if (times[mid] <= t) lo = mid; else hi = mid;
+    }
+    long since = t - times[lo];
+    float fraction = 0.0;
+    if (since > 0) {
+        float length = lo + 1 < h.candleCount ? float(times[lo + 1] - times[lo]) : h.slotMs;
+        if (length > h.slotMs * 1.5) length = h.slotMs;
+        fraction = min(float(since) / max(length, 1.0), 1.0);
+    }
+    return float(int(lo) - u.xOrigin) + fraction;
+}
+
+struct HeatmapOut {
+    float4 position [[position]];
+    float row;                     // buckets above the column's lowest edge
+    uint offset [[flat]];
+    int low [[flat]];
+    int rows [[flat]];
+};
+
+vertex HeatmapOut heatmap_vertex(uint vid [[vertex_id]],
+                                 uint iid [[instance_id]],
+                                 constant ChartUniforms &u [[buffer(0)]],
+                                 constant HeatmapUniforms &h [[buffer(8)]],
+                                 constant HeatmapDrawUniforms &d [[buffer(9)]],
+                                 const device HeatmapColumn *columns [[buffer(11)]],
+                                 const device long *times [[buffer(12)]])
+{
+    HeatmapColumn c = columns[iid];
+    float2 q = quadCorner(vid);
+    float pixels = u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
+    float x = (heatmapPosition(d.startMs + long(c.startMs), u, h, d, times) - u.xLo) * pixels;
+    if (q.x > 0.5) {
+        // A column lasts until the next one starts.
+        bool isLast = iid + 1 >= d.firstHeader + d.count;
+        uint t = isLast ? d.endMs : columns[iid + 1].startMs;
+        float end = (heatmapPosition(d.startMs + long(t), u, h, d, times) - u.xLo) * pixels;
+        // The last one may hold only a few snapshots. A full pixel keeps it from falling between two pixel centers.
+        x = isLast && end > x ? max(end, x + 1.0) : end;
+    }
+
+    // Buckets are centered on their price.
+    float row = q.y * float(c.rows);
+    float price = d.referencePrice + (float(c.low - d.referenceBucket) - 0.5 + row) * d.bucketSize;
+    float y = (price - u.yLo) * u.viewportSize.y / max(u.yHi - u.yLo, 1e-9);
+
+    HeatmapOut out;
+    out.position = toClip(float2(x, y), u.viewportSize);
+    out.row = row;
+    out.offset = c.offset;
+    out.low = c.low;
+    out.rows = int(c.rows);
+    return out;
+}
+
+fragment float4 heatmap_fragment(HeatmapOut in [[stage_in]],
+                                 constant HeatmapUniforms &h [[buffer(8)]],
+                                 constant HeatmapDrawUniforms &d [[buffer(9)]],
+                                 const device ushort *cells [[buffer(10)]])
+{
+    // The buckets this pixel covers. One when zoomed in, so cell edges stay sharp.
+    float reach = d.bucketsPerPixel > 1.0 ? d.bucketsPerPixel * 0.5 : 0.0;
+    int top = in.low + in.rows - 1;
+    int a = clamp(in.low + int(floor(in.row - reach)), in.low, top);
+    int b = clamp(in.low + int(floor(in.row + reach)), in.low, top);
+
+    // Climb the price pyramid until a handful of cells covers them; the largest size wins, so no wall is skipped.
+    const device ushort *level = cells + in.offset;
+    int low = in.low;
+    for (int p = 1; p < HEATMAP_PRICE_LEVELS && b - a > 3; p++) {
+        level += top - low + 1;
+        low >>= 2;
+        top >>= 2;
+        a >>= 2;
+        b >>= 2;
+    }
+    uint best = 0;
+    for (int i = a; i <= min(b, a + 64); i++) {
+        uint code = level[i - low];
+        if ((code & 0x7fff) > (best & 0x7fff)) best = code;
+    }
+    if (best == 0) discard_fragment();
+
+    // Codes are logarithmic, so this is a log scale. The regular range fills most of the ramp; sizes beyond it
+    // ease into the rest instead of clipping, so an exceptional wall still stands out from a common one.
+    float s = max((float(best & 0x7fff) - h.codeLow) * h.codeScale * h.gain, 0.0);
+    float t = s < 1.0 ? 0.7 * pow(s, h.contrast) : 1.0 - 0.3 * exp(-2.5 * (s - 1.0));
+    // Brightness only rises with size: the side's color, a light tint of it, then the wall color. Going through
+    // the tint keeps blue from turning gray on its way to a warm wall color.
+    float4 side = (best & 0x8000) ? h.askColor : h.bidColor;
+    float3 color = mix(side.rgb, mix(side.rgb, float3(1.0), 0.45), smoothstep(0.3, 0.75, t));
+    float wall = smoothstep(0.75, 0.88, t) * h.wallColor.a;
+    color = mix(color, h.wallColor.rgb, wall);
+    float alpha = h.opacity * min(t * 1.15, 1.0) * mix(side.a, 1.0, wall);
+    return float4(color * alpha, alpha);
+}

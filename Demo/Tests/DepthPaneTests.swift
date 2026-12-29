@@ -18,29 +18,41 @@ private struct FailingBookSource: MarketDataSource {
 }
 
 @MainActor @Suite struct DepthPaneTests {
-    @Test func theReplaysBookReachesTheChart() async throws {
-        let btc = MarketSymbol("BTC")
-        var books: [OrderBookSnapshot] = []
-        await DepthPane.follow(ReplaySource.synthetic(count: 5), btc) { books.append($0) }
-        #expect(books.count == 5)
-        let last = try #require(books.last)
-        #expect(last.bids.count == 60 && last.asks.count == 60)
+    private func wait(upTo seconds: Double = 20, until done: () -> Bool) async {
+        let end = ContinuousClock.now + .seconds(seconds)
+        while !done(), ContinuousClock.now < end { try? await Task.sleep(for: .milliseconds(20)) }
+    }
+
+    /// At every interval the book quotes around the chart's price, at the chart's time.
+    @Test(arguments: [Interval.m1, .m5, .h1]) func theReplaysBookKeepsUpWithTheChart(interval: Interval) async throws {
+        let model = ChartModel(sourceKind: .replay, makeSource: AppEnvironment.makeSource)
+        model.interval = interval
+        model.start()
+        func gap() -> (price: Double, minutes: Double)? {
+            guard let book = model.orderBook.latest, let bid = book.bids.first, let ask = book.asks.first,
+                  let candle = model.candles.last else { return nil }
+            return ((bid.price + ask.price) / 2 - candle.close, book.time.timeIntervalSince(candle.openTime) / 60)
+        }
+        await wait { model.candleCount > 100 && gap().map { abs($0.minutes) <= interval.seconds / 60 + 2 } == true }
+        try await Task.sleep(for: .seconds(1.5))
+        let (price, minutes) = try #require(gap())
+        #expect(abs(price) < 150 && minutes >= -1 && minutes <= interval.seconds / 60 + 1, "\(price) \(minutes)")
 
         let renderer = DepthChartRenderer()
-        renderer.book = last
+        renderer.book = model.orderBook.latest
         #expect(renderer.snapshot(width: 800, height: 400) != nil)
     }
 
-    @Test func reconnectsAfterAnErrorAndStopsWhenCanceled() async throws {
-        let count = Counter()
-        let task = Task { await DepthPane.follow(FailingBookSource(), MarketSymbol("X")) { _ in count.value += 1 } }
+    @Test func reconnectsAfterAnErrorAndStopsForAnotherMarket() async throws {
+        let model = OrderBookModel()
+        model.restart(source: FailingBookSource(), symbol: MarketSymbol("X"), interval: .m1, isLive: true)
+        await wait { model.latest != nil }
+        #expect(model.latest?.bids.first?.price == 99)
         try await Task.sleep(for: .seconds(2.6)) // the first retry waits two seconds
-        #expect(count.value == 2)
-        task.cancel()
-        await task.value
+        #expect(model.history.count >= 1)
+        model.restart(source: ReplaySource(recordings: [:]), symbol: MarketSymbol("Y"), interval: .m1, isLive: false)
+        #expect(model.latest == nil)
     }
-
-    private final class Counter { var value = 0 }
 
     @Test func launchArgumentAndLook() {
         #expect(!LookModel(launch: LaunchOptions(arguments: [])).showsDepth)
