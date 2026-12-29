@@ -40,6 +40,8 @@ import Foundation
 ///   Define `float4 prefilter(float4 color, ChartInput in, Params p)` to choose what gets blurred, for example
 ///   only the bright parts for a bloom. Without it the whole chart is blurred.
 ///
+/// `discard_fragment()` leaves the pixel as it was. In `prefilter` it means no light.
+///
 /// Macros, constants and helper functions are fine in the source; function constants aren't, use a parameter instead.
 ///
 /// The source is compiled and run on the GPU, so only register shaders you trust. A shader that loops for too long

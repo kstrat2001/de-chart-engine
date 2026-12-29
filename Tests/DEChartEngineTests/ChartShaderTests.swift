@@ -491,6 +491,40 @@ import Testing
         }
     }
 
+    /// `discard_fragment()` leaves the color that was there, in every pass; in a prefilter it adds no light.
+    @Test func discardedPixelsKeepTheirColor() async throws {
+        let plain = try pixels(try await makeRenderer())
+        for reads in [ChartShader.Input.pixel, .frame] {
+            let half = ChartShader(manifest: Self.manifest("half"), source: """
+                float4 effect(float4 color, ChartInput in, Params p\(reads == .frame ? ", ChartFrame frame" : "")) {
+                    if (in.uv.x < 0.5) discard_fragment();
+                    return float4(1.0, 0.0, 0.0, 1.0);
+                }
+                """, reads: reads)
+            for chain in [[half], [Self.shift, half], [half, Self.shift]] {
+                let before = chain[0] == Self.shift ? Self.shifted(plain, by: 10) : plain
+                var expected = before
+                for y in 0..<Self.height { for x in (Self.width / 2)..<Self.width {
+                    expected.replaceSubrange((y * Self.width + x) * 4..<(y * Self.width + x) * 4 + 4, with: [255, 0, 0, 255])
+                } }
+                if chain.last == Self.shift { expected = Self.shifted(expected, by: 10) }
+                #expect(try pixels(try await makeRenderer(chain)) == expected, "\(reads) \(chain.map(\.id))")
+            }
+        }
+        func bloom(_ dark: String) -> ChartShader {
+            ChartShader(manifest: Self.manifest("bloom"), source: """
+                float4 prefilter(float4 color, ChartInput in, Params p) { if (in.uv.x < 0.5) \(dark); return in.uv.x < 0.5 ? float4(0.0) : color; }
+                float4 effect(float4 color, ChartInput in, Params p, ChartFrame frame) { return frame.blurred(in.uv, 12.0); }
+                """, reads: .frame)
+        }
+        let dark = try pixels(try await makeRenderer([bloom("color = 0.0")]))
+        let renderer = try await makeRenderer([bloom("return 1.0")]) // leaves light behind in the soft copy
+        _ = try pixels(renderer)
+        renderer.shaders = [bloom("discard_fragment()")]
+        await renderer.prepareShaders()
+        #expect(try pixels(renderer) == dark)
+    }
+
     // MARK: Messages
 
     private func error(_ source: String, reads: ChartShader.Input = .pixel, parameters: [EffectParameter] = []) async throws -> ChartShaderError {
@@ -569,7 +603,18 @@ import Testing
                 return float4(color.rgb + p.k * frame.blurred(in.uv, 24.0).rgb, 1.0);
             }
             """, reads: .frame)
-        let shaders = [Self.invert, Self.shift, blur, { var s = Self.invert; s.manifest.id = "again"; return s }()]
+        let half = ChartShader(manifest: Self.manifest("half"), source: """
+            float4 effect(float4 color, ChartInput in, Params p) { if (in.uv.x < 0.5) discard_fragment(); return color.bgra; }
+            """)
+        // After another blur, whose light is still in the soft copy.
+        let dim = ChartShader(manifest: Self.manifest("dim"), source: """
+            float4 prefilter(float4 color, ChartInput in, Params p) { if (in.uv.x < 0.5) discard_fragment(); return color * 0.5; }
+            float4 effect(float4 color, ChartInput in, Params p, ChartFrame frame) {
+                float4 light = frame.blurred(in.uv, 12.0);
+                return float4(color.rgb * 0.5 + light.rgb * 0.3 + light.a * 0.2, 1.0);
+            }
+            """, reads: .frame)
+        let shaders = [Self.invert, Self.shift, blur, dim, half, { var s = Self.invert; s.manifest.id = "again"; return s }()]
         let tile = try pixels(try await makeRenderer(shaders))
 
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -585,7 +630,7 @@ import Testing
 
         let input = ChartShaderInput(size: SIMD2(Float(Self.width), Float(Self.height)), scale: 2, time: 0, background: [0, 0, 0, 1], price: nil)
         let plan = try #require(passes.plan(shaders: compiled, version: 1, effects: .standard, input: input, output: output, slot: 0, frame: 1, completed: 0))
-        #expect(plan.passes.count == 5 && plan.passes[0].isEmpty)
+        #expect(plan.passes.count == 7 && plan.passes[0].isEmpty)
         let commandBuffer = try #require(device.makeCommandQueue()?.makeCommandBuffer())
         let blit = try #require(commandBuffer.makeBlitCommandEncoder())
         blit.copy(from: chart, to: plan.chartTarget)

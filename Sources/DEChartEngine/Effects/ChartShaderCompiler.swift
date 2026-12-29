@@ -25,6 +25,8 @@ struct CompiledChartShader: @unchecked Sendable {
     var effect: any MTLRenderPipelineState
     /// Only for effects that blur.
     var blur: ChartShaderBlur?
+    /// Only for effects that discard pixels in a pass of their own: draws the picture they leave there.
+    var copy: (any MTLRenderPipelineState)?
 }
 
 /// Pipelines that fill the soft copy of the chart: its first level, then each level from the one before.
@@ -38,6 +40,10 @@ struct ChartShaderProgram: Sendable, Equatable {
     var source: String
     /// The function calls `frame.blurred`, so it needs the soft copy of the chart.
     var usesBlur: Bool
+    /// The source mentions `discard_fragment`, so its passes can't count on every pixel being written.
+    var discards: Bool
+    /// The effect discards pixels in a pass of its own, which starts empty.
+    var needsCopy: Bool
 
     // Names given to the compiler with #line, so its messages say which part they are about.
     static let userFile = "effect"
@@ -48,6 +54,8 @@ struct ChartShaderProgram: Sendable, Equatable {
         let functions = readsFrame ? Self.functionNames(in: shader.source) : []
         usesBlur = functions.contains("blurred")
         let hasPrefilter = usesBlur && functions.contains("prefilter")
+        discards = shader.source.contains("discard_fragment")
+        needsCopy = discards && (readsFrame || backend == .texture)
 
         let members = shader.manifest.parameters.map { "\(Self.metalType($0.kind)) \($0.key);" }
         let assignments = shader.manifest.parameters.enumerated().map { i, p in
@@ -71,6 +79,7 @@ struct ChartShaderProgram: Sendable, Equatable {
         case (.frame, _): parts.append(Self.frameEntry(blur: usesBlur))
         }
         if usesBlur { parts.append(Self.prefilterEntry(call: hasPrefilter)) }
+        if needsCopy { parts.append(Self.copyEntry) }
         source = parts.joined(separator: "\n") + "\n"
     }
 
@@ -218,7 +227,7 @@ struct ChartShaderProgram: Sendable, Equatable {
     /// `#undef` for every word of the engine's part that follows the source.
     private static let undefineEngineWords: String = {
         let engine = [entryDeclarations, parametersEntry(["p.x = v[0].x;"]), tileEntry, textureEntry, frameEntry(blur: true),
-                      prefilterEntry(call: true)].joined(separator: "\n")
+                      prefilterEntry(call: true), copyEntry].joined(separator: "\n")
         let words = Set(engine.split { !($0.isLetter || $0.isNumber || $0 == "_") }.filter { !$0.first!.isNumber })
         return words.sorted().map { "#undef \($0)" }.joined(separator: "\n")
     }()
@@ -247,6 +256,13 @@ struct ChartShaderProgram: Sendable, Equatable {
         }
         """
     }
+
+    /// Draws the chart as it is, under an effect that leaves some of its pixels alone.
+    private static let copyEntry = """
+        fragment float4 dechart_copy(DEChartVertexOut in [[stage_in]], texture2d<float> chart [[texture(0)]]) {
+            return chart.read(uint2(in.position.xy));
+        }
+        """
 
     /// Fills the half-size soft copy. The prefilter runs on each of the four source pixels before they are averaged,
     /// so thin bright lines pass a threshold at full strength.
@@ -291,6 +307,7 @@ enum ChartShaderCompiler {
     private struct Entry: @unchecked Sendable {
         var effect: any MTLRenderPipelineState
         var blur: ChartShaderBlur?
+        var copy: (any MTLRenderPipelineState)?
         var lastUse: UInt64
     }
     private struct Cache: Sendable {
@@ -314,7 +331,7 @@ enum ChartShaderCompiler {
             cache.entries[key]?.lastUse = cache.clock
             return cache.entries[key]
         }
-        return entry.map { CompiledChartShader(shader: shader, program: program, effect: $0.effect, blur: $0.blur) }
+        return entry.map { CompiledChartShader(shader: shader, program: program, effect: $0.effect, blur: $0.blur, copy: $0.copy) }
     }
 
     /// Compiles off the calling thread. `isCurrent` is checked first, so superseded edits are skipped (`completion` isn't called).
@@ -354,8 +371,10 @@ enum ChartShaderCompiler {
                 prefilter: try pipeline("dechart_prefilter", label: shader.id + " prefilter", formats: [ChartShaderPasses.softFormat],
                                         library: library, device: device, backend: backend),
                 halve: try halvePipeline(library: library, device: device, backend: backend)) : nil
+            let copy = program.needsCopy
+                ? try pipeline("dechart_copy", label: shader.id + " copy", formats: formats, library: library, device: device, backend: backend) : nil
             let key = Key(device: device.registryID, backend: backend, source: program.source)
-            let entry = Entry(effect: effect, blur: blur, lastUse: 0)
+            let entry = Entry(effect: effect, blur: blur, copy: copy, lastUse: 0)
             cache.withLock { cache in
                 cache.clock += 1
                 cache.entries[key] = entry
@@ -364,7 +383,7 @@ enum ChartShaderCompiler {
                     cache.entries[oldest] = nil
                 }
             }
-            return .success(CompiledChartShader(shader: shader, program: program, effect: effect, blur: blur))
+            return .success(CompiledChartShader(shader: shader, program: program, effect: effect, blur: blur, copy: copy))
         } catch {
             return failure([.init(message: error.localizedDescription)])
         }
