@@ -35,7 +35,7 @@ struct ContentView: View {
                 // Its own view, so chart data, effects and viewport changes don't re-evaluate this body.
                 VStack(spacing: 0) {
                     ChartPane(model: model, look: look, playback: playback)
-                    // Playback has no order book.
+                    // The depth chart shows the source's newest book, not the one at the playhead.
                     if look.showsDepth, !playback.isActive {
                         Divider()
                         DepthPane(model: model, look: look)

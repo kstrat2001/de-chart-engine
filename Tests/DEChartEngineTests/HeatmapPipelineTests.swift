@@ -40,18 +40,21 @@ import Testing
     }
 
     /// On screen, frames go on without the heatmap until it is ready.
-    @Test func framesDoNotWaitForIt() async throws {
-        let r = ChartRenderer(useInMemoryShaderCache: false, pipelineCacheDirectory: nil)
+    @Test func framesDoNotWaitForIt() throws {
+        let device = try #require(MTLCreateSystemDefaultDevice())
+        let r = ChartRenderer()
         set(r)
+        let gate = DispatchSemaphore(value: 0)
+        r.core.heatmapPipeline = HeatmapPipeline {
+            _ = gate.wait(timeout: .now() + 5)
+            return HeatmapPipeline(device: device, cacheDirectory: nil, metallibURL: nil, useInMemoryCache: true).get(wait: true)
+        }
         r.orderBook = history()
         let image = try PixelGrid(try #require(r.animatedSnapshot(width: 800, height: 400)))
-        #expect(image.light(300, 200) > 0) // the candles are there
-        let device = try #require(r.core.device)
-        #expect(HeatmapPipeline(device: device, cacheDirectory: nil, metallibURL: nil, useInMemoryCache: false).get(wait: false) == nil)
-        for _ in 0..<500 where r.core.heatmapDrawCount == 0 {
-            try await Task.sleep(for: .milliseconds(10))
-            _ = r.animatedSnapshot(width: 800, height: 400)
-        }
+        #expect(image.light(300, 200) > 0 && r.core.heatmapDrawCount == 0) // the candles are there
+        gate.signal()
+        #expect(try HeatmapRenderTests.draw(r).litColumns(row: 320).count == 800)
+        _ = r.animatedSnapshot(width: 800, height: 400)
         #expect(r.core.heatmapDrawCount > 0)
     }
 

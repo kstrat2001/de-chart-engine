@@ -9,18 +9,27 @@ final class HeatmapPipeline: @unchecked Sendable {
         case done((any MTLRenderPipelineState)?)
     }
 
-    private let device: any MTLDevice
-    private let cacheDirectory: URL?
-    private let metallibURL: URL?
-    private let useInMemoryCache: Bool
+    private let build: @Sendable () -> (any MTLRenderPipelineState)?
     private let condition = NSCondition()
     private var state = State.idle
 
-    init(device: any MTLDevice, cacheDirectory: URL?, metallibURL: URL?, useInMemoryCache: Bool) {
-        self.device = device
-        self.cacheDirectory = cacheDirectory
-        self.metallibURL = metallibURL
-        self.useInMemoryCache = useInMemoryCache
+    init(build: @escaping @Sendable () -> (any MTLRenderPipelineState)?) {
+        self.build = build
+    }
+
+    convenience init(device: any MTLDevice, cacheDirectory: URL?, metallibURL: URL?, useInMemoryCache: Bool) {
+        self.init {
+            do {
+                let loaded = try ShaderLibrary.make(device: device, part: .heatmap, metallibURL: metallibURL, useInMemoryCache: useInMemoryCache)
+                return try ChartRenderCore.makePipelines(
+                    [PipelineSpec("heatmap", "heatmap_vertex", "heatmap_fragment", .over, .off)],
+                    device: device, library: loaded.library, fingerprint: loaded.fingerprint + "|heatmap", cacheDirectory: cacheDirectory
+                ).0.first
+            } catch {
+                print("DEChartEngine: heatmap setup failed: \(error)")
+                return nil
+            }
+        }
     }
 
     /// The pipeline, or nil while it is built in the background. `wait` returns it as soon as it is ready:
@@ -47,17 +56,4 @@ final class HeatmapPipeline: @unchecked Sendable {
 
     /// For tests: whether anything has asked for it.
     var isIdle: Bool { condition.withLock { if case .idle = state { true } else { false } } }
-
-    private func build() -> (any MTLRenderPipelineState)? {
-        do {
-            let loaded = try ShaderLibrary.make(device: device, part: .heatmap, metallibURL: metallibURL, useInMemoryCache: useInMemoryCache)
-            return try ChartRenderCore.makePipelines(
-                [PipelineSpec("heatmap", "heatmap_vertex", "heatmap_fragment", .over, .off)],
-                device: device, library: loaded.library, fingerprint: loaded.fingerprint + "|heatmap", cacheDirectory: cacheDirectory
-            ).0.first
-        } catch {
-            print("DEChartEngine: heatmap setup failed: \(error)")
-            return nil
-        }
-    }
 }

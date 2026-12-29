@@ -52,6 +52,7 @@ public final class OrderBookHistory: @unchecked Sendable {
         var segments: [OrderBookSegment] = []
         var count = 0
         var byteCount = 0
+        var peakByteCount = 0
         var bucketSize: Double?
         var scale = OrderBookScale()
     }
@@ -95,6 +96,8 @@ public final class OrderBookHistory: @unchecked Sendable {
     public var isEmpty: Bool { count == 0 }
     /// Memory held for the snapshots, in bytes.
     public var byteCount: Int { published.withLockUnchecked { $0.byteCount } }
+    /// For tests: the most it held at once, including segments that were being copied.
+    var peakByteCount: Int { published.withLockUnchecked { $0.peakByteCount } }
     /// Times of the oldest and newest snapshot held.
     public var timeRange: ClosedRange<Date>? {
         published.withLockUnchecked { p in
@@ -140,13 +143,12 @@ public final class OrderBookHistory: @unchecked Sendable {
             spacingIndex += 1
         }
 
-        // Books on both sides of a pause share a segment, unless the run before it was long enough to have its own.
+        // Books on both sides of a pause share a segment.
         var pads = 0, fits = writer != nil
         if let writer {
             if !contiguous {
-                alignment = max(Self.powerOfTwo(from: min(runLength, Self.longestSharedRun)), alignment / 2)
+                alignment = max(Self.powerOfTwo(from: min(runLength, Self.largestAlignment)), alignment / 2)
                 pads = writer.pads(alignment: alignment)
-                fits = runLength <= Self.longestSharedRun
             }
             fits = fits && writer.fits(scratch, pads: pads, ms: ms, bucket: bucket)
         }
@@ -163,7 +165,7 @@ public final class OrderBookHistory: @unchecked Sendable {
             opened = OrderBookSegment(storage: new.storage, count: 0, endMs: 0, isClosed: false)
         }
         guard let writer else { return false }
-        if opened == nil, pads > 0 { writer.appendPads(pads, from: heldUntil, until: ms) }
+        if opened == nil, pads > 0 { writer.appendPads(pads, from: min(heldUntil, ms), until: ms) }
         writer.append(scratch, ms: ms, histogram: &histogram)
         lastMs = ms
         runLength = contiguous ? runLength + 1 : 1
@@ -176,6 +178,7 @@ public final class OrderBookHistory: @unchecked Sendable {
             if let opened {
                 p.segments.append(opened)
                 p.byteCount += opened.storage.byteCount
+                p.peakByteCount = max(p.peakByteCount, p.byteCount)
             }
             let last = p.segments.count - 1
             p.segments[last].count = writer.count
@@ -214,8 +217,8 @@ public final class OrderBookHistory: @unchecked Sendable {
 
     /// How long the newest book stays while the usual spacing isn't known: longer than slow feeds take between two books.
     private static let firstHoldMs: Int64 = 20_000
-    /// Longer runs end their segment at a pause. Aligning the next run behind them would waste too many columns.
-    private static let longestSharedRun = 64
+    /// Aligning runs to more columns than this would waste too many of them.
+    private static let largestAlignment = 64
 
     /// Feeds often send a few books at once after connecting, so the first spacings say little.
     private var knowsSpacing: Bool { spacings.count >= 8 }
@@ -235,6 +238,7 @@ public final class OrderBookHistory: @unchecked Sendable {
         }
         published.withLockUnchecked { p in
             guard let last = p.segments.indices.last else { return }
+            if storage !== p.segments[last].storage { p.peakByteCount = max(p.peakByteCount, p.byteCount + storage.byteCount) }
             p.byteCount += storage.byteCount - p.segments[last].storage.byteCount
             p.segments[last].storage = storage
             p.segments[last].isClosed = true

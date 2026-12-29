@@ -135,7 +135,7 @@ struct BookGenerator: RandomNumberGenerator {
                 worst = max(worst, real, history.byteCount)
                 if i > 20 { fewest = min(fewest, history.count) }
             }
-            #expect(worst <= budget, "\(worst)")
+            #expect(worst <= budget && history.peakByteCount <= budget, "\(worst), \(history.peakByteCount)")
             #expect(fewest >= 8, "\(fewest) snapshots held")
         }
     }
@@ -166,6 +166,8 @@ struct BookGenerator: RandomNumberGenerator {
             return history.allSegments().count
         }
         #expect(segments(0.5) { Double($0) } <= 30)
+        // Longer runs share one too, as long as they fit.
+        #expect(segments(nil) { Double($0 / 100) * 5_000 + Double($0 % 100) } <= 20)
         // Three quick books, then nothing for 18 seconds.
         #expect(segments(nil) { Double($0 / 3) * 18 + Double($0 % 3) * 0.1 } <= 60)
     }

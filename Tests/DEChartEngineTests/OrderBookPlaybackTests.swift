@@ -51,6 +51,39 @@ import Testing
         }
     }
 
+    /// Whatever the renderer can reach at a playhead is what a history without the later books holds, pauses included.
+    @Test func theSegmentsAreCutAtThePlayhead() throws {
+        var rng = BookGenerator(state: 3), t = 0.0
+        // Runs of one to twelve books with pauses, then a long one that fills more than one segment.
+        let books = (0..<3_000).map { i -> OrderBookSnapshot in
+            t += i > 20 && i < 600 && Int.random(in: 0..<5, using: &rng) == 0 ? 100 : 2
+            return makeBook(at: t, levels: 6, walls: [97: Double.random(in: 2...90, using: &rng)])
+        }
+        let all = history(books)
+        #expect(all.view(from: .min, to: .max, until: Int64(bookStart.timeIntervalSince1970 * 1_000) - 1).segments.isEmpty)
+        for n in [1, 2, 25, 130, 333, 599, 611, 1_700, 2_999, 3_000] {
+            let past = history(Array(books[..<n])).allSegments()
+            let from = Int64((books[n - 1].time.timeIntervalSince1970 * 1_000).rounded())
+            let next = n < books.count ? Int64((books[n].time.timeIntervalSince1970 * 1_000).rounded()) : from + 5_000
+            for until in [from, from + 700, next - 1] {
+                let cut = all.view(from: .min, to: .max, until: until).segments
+                try #require(cut.count == past.count, "\(n) books")
+                let a = try #require(cut.last), b = try #require(past.last)
+                #expect(a.count == b.count && a.storage.startMs == b.storage.startMs, "\(n) books")
+                #expect(a.storage.startMs + Int64(a.endMs) <= until && (until - from > 700 || a.endMs > 0 || until == from), "\(n) books")
+                for level in 0..<a.levelCount {
+                    for i in 0..<a.columnCount(level: level) {
+                        let x = a.column(level: level, i), y = b.column(level: level, i)
+                        if x.startMs != y.startMs || x.endMs != y.endMs || a.cells(level: level, column: i, priceLevel: 0) != b.cells(level: level, column: i, priceLevel: 0) {
+                            Issue.record("\(n) books, level \(level), column \(i)")
+                            return
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @Test func seekingBackHidesLaterBooksAgain() throws {
         let p = playback(hour: 12.5), h = history(books())
         let r = try HeatmapRenderTests.renderer([], h, visible: 20, right: 25)
@@ -95,6 +128,36 @@ import Testing
         #expect(walls.bid?.price == 90 && (walls.bid?.size ?? 0) < 51)
         #expect(OrderBookReadout.summary(of: h, until: limit) == OrderBookReadout.summary(of: history(books().filter { $0.time <= p.currentTime! })))
         #expect(OrderBookReadout.summary(of: h, until: .min) == "No orders recorded")
+        // The first candle alone doesn't show how long it lasts, the playback does.
+        p.seek(to: bookStart.addingTimeInterval(0.4 * hour))
+        func first(_ hour: Double) -> OrderBookHistory.RestingSize? {
+            OrderBookProbe.resting(at: CGPoint(x: hour * 80, y: 300), size: CGSize(width: 800, height: 400), history: h, buffer: p.candleBuffer,
+                                   viewport: ChartViewport(visibleCount: 10, rightEdge: 10), sampleCount: 1, priceRange: (80, 120))
+        }
+        #expect(first(0.3) != nil && first(0.5) == nil)
+    }
+
+    /// The scale moves on from the frame before, and must be the one a fresh count gives: after small steps and seeks in
+    /// both directions, and while new books push out the oldest.
+    @Test func theScaleDependsOnlyOnThePlayhead() {
+        var rng = BookGenerator(state: 21)
+        let h = OrderBookHistory(bucketSize: 1, memoryBudget: 512 << 10)
+        var cursor = OrderBookScaleCursor(), at = 2_000, evicted = 0
+        for i in 0..<9_000 {
+            h.append(makeBook(at: Double(i), levels: 8, size: Double.random(in: 1...3, using: &rng) * (i / 1_500 % 2 == 0 ? 1 : 40)))
+            guard i > 2_500, i % 3 == 0 else { continue }
+            at = i % 90 == 0 ? Int.random(in: (i - 2_400)..<i, using: &rng) : min(max(at + Int.random(in: -3...4, using: &rng), 0), i)
+            let until = Int64((bookStart.timeIntervalSince1970 + Double(at)) * 1_000)
+            var fresh = OrderBookScaleCursor()
+            if cursor.scale(of: h, until: until) != fresh.scale(of: h, until: until) { Issue.record("book \(i), playhead \(at)"); return }
+            evicted = i + 1 - h.count
+        }
+        #expect(evicted > 1_000)
+        // The scale follows the sizes up to the playhead, not the ones after it.
+        let calm = OrderBookHistory(bucketSize: 1)
+        for i in 0..<3_000 { calm.append(makeBook(at: Double(i), levels: 8, size: i < 2_000 ? 1 : 400)) }
+        let early = cursor.scale(of: calm, until: Int64((bookStart.timeIntervalSince1970 + 1_990) * 1_000)).high
+        #expect(early < Float(OrderBookHistory.encode(1.5, side: .bid)) && early < cursor.scale(of: calm, until: .max).high - 1_000)
     }
 
     @Test func onlyPlaybackSetsALimit() {

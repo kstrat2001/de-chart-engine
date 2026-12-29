@@ -427,7 +427,7 @@ final class ChartRenderCore: @unchecked Sendable {
     private(set) var shaderPasses: ChartShaderPasses?
     /// Exists only while the heatmap effect is on and has a history.
     private var heatmap: HeatmapLayer?
-    private(set) var heatmapPipeline: HeatmapPipeline?
+    var heatmapPipeline: HeatmapPipeline?
     /// First candle whose time the heatmap layer hasn't seen.
     private var heatmapDirty = 0
 

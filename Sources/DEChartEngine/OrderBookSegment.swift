@@ -315,7 +315,7 @@ final class OrderBookSegmentWriter {
         // Whole pages, so rounding up can't exceed the limit.
         let available = (byteLimit - SizeHistogram().byteCount) / OrderBookStorage.pageSize * OrderBookStorage.pageSize
         var columns = 1_024
-        while columns > 4, headers(columns) + 2 * cells(columns) > available { columns /= 2 }
+        while columns > 64, headers(columns) + 2 * cells(columns) > available { columns /= 2 }
         return (columns, min(cells(columns), (available - headers(columns)) / 2))
     }
 

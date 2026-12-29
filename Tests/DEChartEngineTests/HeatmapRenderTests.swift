@@ -207,6 +207,57 @@ import Testing
         }
     }
 
+    /// The same as for a steady feed: a wall in one book stays visible beside pauses that are wide enough to see.
+    @Test(arguments: [(300, 0.4), (40, 3), (3, 0.5)]) func aShortWallSurvivesBetweenPauses(run: Int, spacing: Double) throws {
+        let history = OrderBookHistory(bucketSize: 1)
+        for i in 0..<(100 * run) {
+            history.append(makeBook(at: Double(i / run) * 300 + Double(i % run) * spacing, levels: 15, walls: (45..<55).contains(i / run) && i % run == run / 2 ? [90: 400] : [:]))
+        }
+        let r = try Self.renderer(Self.candles(501), history, visible: 1_000, right: 1_000)
+        var strengths: [Int] = []
+        for step in 0..<12 { // eighths of a pixel, 75 seconds each
+            r.viewport = ChartViewport(visibleCount: 1_000, rightEdge: 1_000 + Double(step) * 0.15625, manualPriceRange: 80...120)
+            let image = try Self.draw(r)
+            for i in 45..<55 {
+                let x = Int((Double(i) * 5 + Double(run / 2) * spacing / 60 - Double(step) * 0.15625) * 0.8)
+                strengths.append(((x - 1)...(x + 1)).map { image.light($0, 300) - image.light($0, 320) }.max() ?? 0)
+            }
+            // Four pixels a run. Up to 1.6 of them are lit, and up to one more so that no column is thinner than a pixel.
+            #expect(image.litColumns(row: 320).count <= 300, "step \(step)")
+        }
+        #expect(strengths.min()! > 100, "\(strengths)")
+    }
+
+    /// A long run after many single books is drawn as if it stood alone.
+    @Test func aShortWallSurvivesAfterSingleBooks() throws {
+        let history = OrderBookHistory(bucketSize: 1, maximumGap: 100)
+        for i in 0..<40 { history.append(makeBook(at: Double(i) * 300, levels: 15)) }
+        for i in 0..<20 { history.append(makeBook(at: 12_000 + Double(i) * 0.4, levels: 15)) }
+        for i in 0..<20 { history.append(makeBook(at: 12_600 + Double(i) * 300, levels: 15)) }
+        for i in 0..<900 { history.append(makeBook(at: 18_600 + Double(i) * 0.4, levels: 15, walls: i == 450 ? [90: 400] : [:])) }
+        let r = try Self.renderer(Self.candles(501), history, visible: 1_000, right: 1_000)
+        for step in 0..<12 {
+            r.viewport = ChartViewport(visibleCount: 1_000, rightEdge: 1_000 + Double(step) * 0.15625, manualPriceRange: 80...120)
+            let image = try Self.draw(r), x = Int((313 - Double(step) * 0.15625) * 0.8)
+            #expect(((x - 2)...(x + 2)).map { image.light($0, 300) - image.light($0, 320) }.max()! > 100, "step \(step)")
+        }
+    }
+
+    /// Empty books are a pause too: merged columns must not fill it while it is wider than a pixel.
+    @Test func emptyBooksStayEmptyWhenZoomedOut() throws {
+        let history = OrderBookHistory(bucketSize: 1)
+        for i in 0..<18_000 { history.append(Self.book(Double(i), wall: i % 60 < 20 ? 50 : nil)) }
+        // 30 seconds a pixel: two pixels a minute, at most 1 + 2/3 of them lit.
+        let lit = try Self.draw(Self.renderer(Self.candles(300), history, visible: 400, right: 400)).litColumns(row: 300)
+        #expect(lit.count >= 299 && lit.count < 560, "\(lit.count)")
+        #expect(stride(from: 2, to: 596, by: 2).allSatisfy { lit.contains($0) || lit.contains($0 + 1) })
+        // A pause that fits into a merged column: 28 of 32 seconds, at 17 seconds a pixel.
+        let short = OrderBookHistory(bucketSize: 1)
+        for i in 0..<18_000 { short.append(Self.book(Double(i), wall: i % 32 < 2 || i % 32 >= 30 ? 50 : nil)) }
+        let some = try Self.draw(Self.renderer(Self.candles(300), short, visible: 226.7, right: 300)).litColumns(row: 300)
+        #expect(some.count >= 420 && some.count < 640, "\(some.count)")
+    }
+
     /// Books shown for half of each second: zoomed out they must form an even band, not a pattern of gaps, in few draws.
     @Test func shortHoldsDrawAnEvenBand() throws {
         let history = OrderBookHistory(bucketSize: 1, maximumGap: 0.5)
@@ -216,6 +267,22 @@ import Testing
             let image = try Self.draw(r)
             #expect(image.litColumns(row: 320).count >= 799, "visible \(visible)")
             #expect(r.core.heatmapDrawCount <= 30)
+        }
+        // Up to the newest book, whatever part of it is merged already.
+        for count in 780..<796 {
+            let live = OrderBookHistory(bucketSize: 1, maximumGap: 0.5)
+            for i in 0..<count { live.append(makeBook(at: Double(i), levels: 15)) }
+            let lit = try Self.draw(Self.renderer(Self.candles(14), live, visible: 40.0 / 3, right: 40.0 / 3)).litColumns(row: 320)
+            #expect(lit.count >= count - 1 && lit.last! == lit.count - 1, "\(count) books, \(lit.count) pixels")
+        }
+        // Runs of different lengths, so that the newest part can start with a pause.
+        var rng = BookGenerator(state: 9)
+        for books in 700..<760 {
+            let live = OrderBookHistory(bucketSize: 1, maximumGap: 0.5)
+            var t = 0.0
+            for _ in 0..<books { live.append(makeBook(at: t, levels: 15)); t += Int.random(in: 0..<2, using: &rng) == 0 ? 0.4 : 0.9 }
+            let lit = try Self.draw(Self.renderer(Self.candles(14), live, visible: 80.0 / 3, right: 80.0 / 3)).litColumns(row: 320)
+            #expect(lit.last! == lit.count - 1, "\(books) books")
         }
         // Zoomed in, the pauses show: 20 pixels a book, half of them lit.
         let slow = OrderBookHistory(bucketSize: 1, maximumGap: 7.5)
