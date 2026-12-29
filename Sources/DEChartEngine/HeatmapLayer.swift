@@ -181,12 +181,7 @@ final class HeatmapLayer {
             if ms.isFinite, abs(ms) < 1e17 { previous = max(previous, Int64(ms.rounded())) } else if previous == .min { previous = 0 }
             times.append(previous)
         }
-        // Median spacing of the newest candles, so a gap doesn't count.
-        var spacings: [Int64] = []
-        for i in Swift.stride(from: times.count - 1, to: max(times.count - 34, 0), by: -1) where times[i] > times[i - 1] {
-            spacings.append(times[i] - times[i - 1])
-        }
-        if !spacings.isEmpty { slotMs = spacings.sorted()[spacings.count / 2] }
+        slotMs = OrderBookProbe.usualSpacing(candles)
         for i in slots.indices { slots[i].timesDirty = min(slots[i].timesDirty, start) }
     }
 

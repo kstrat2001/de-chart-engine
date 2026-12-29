@@ -154,8 +154,9 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
     @Test func firstPassStartsFromTheFirstStep() {
         let look = LookModel(launch: LaunchOptions(arguments: []))
         Showcase.apply(at: 0, to: look)
-        // Disabled effects get their strength zeroed by the blend, so compare what's drawn.
-        #expect(!look.effects.isEnabled("glow") && look.effects.float("glow", "intensity") == 0)
+        // An effect that is off on both sides of the blend keeps its strength, so switching it on later shows it.
+        #expect(!look.effects.isEnabled("glow"))
+        #expect(look.effects.float("glow", "intensity") == Showcase.steps[0].look.float("glow", "intensity"))
         #expect(!look.effects.isEnabled("grid"))
         for id in ["line", "glow", "grid", "live"] { #expect(look.effects.isEnabled(id) == Showcase.steps[0].look.isEnabled(id)) }
         #expect(look.series == Showcase.steps[0].series)

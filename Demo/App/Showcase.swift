@@ -59,6 +59,10 @@ final class Showcase {
                 e.set(.float(0.45 - 0.37 * wave(p)), "live", "smoothing")
                 e.set(.float(p > 0.5 ? 0.6 : 0), "live", "pulse")
             },
+            Step(caption: "Order book heatmap", duration: 9, series: .candles, look: with(.classic) { $0.setEnabled(true, "heatmap") },
+                 visibleCount: 110, section: "heatmap") { e, p in
+                e.set(.float(2.3 + 1.5 * wave(p)), "heatmap", "contrast")
+            },
             Step(caption: "Line over candles", duration: 5, series: .candlesAndLine,
                  look: with(.classic) { $0.setEnabled(false, "glow"); $0.set(.toggle(false), "line", "fill") }, visibleCount: 100, section: "line"),
             Step(caption: "Antialiased line", duration: 4, series: .line, look: ChartPreset.minimal.effects, visibleCount: 160, section: "line"),

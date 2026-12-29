@@ -417,6 +417,10 @@ final class ChartRenderCore: @unchecked Sendable {
     /// First candle whose time the heatmap layer hasn't seen.
     private var heatmapDirty = 0
 
+    // Benchmarks: CPU timing of the last snapshot, and the GPU time of each command buffer.
+    private(set) var offscreenTiming = Timing()
+    var offscreenGPUTime: (@Sendable (Double) -> Void)?
+
     init(
         useInMemoryShaderCache: Bool = true,
         pipelineCacheDirectory: URL? = ShaderLibrary.defaultPipelineCacheDirectory,
@@ -763,6 +767,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let state = inputs.withLock { $0 }
         guard render(to: texture, state: state, scale: scale, time: time, drawable: nil, animated: animated, timing: &timing, presentHook: nil),
               frameNumber == target, frameEvent.wait(untilSignaledValue: target, timeoutMS: 10_000) else { return nil }
+        offscreenTiming = timing
 
         let bytesPerRow = width * 4
         var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
@@ -1181,8 +1186,9 @@ final class ChartRenderCore: @unchecked Sendable {
         heatmapDirty = Int.max
     }
 
-    /// Whether the renderer holds no heatmap memory (tests).
+    // For tests: whether the renderer holds no heatmap memory, and how many draws the last frame used.
     var heatmapIsIdle: Bool { heatmap == nil }
+    var heatmapDrawCount: Int { heatmap?.draws.count ?? 0 }
 
     /// Records the frame's draws through API-neutral closures, shared by the Metal 4 and simulator paths.
     /// draw takes (primitive, vertexStart, vertexCount, instanceCount, baseInstance).
@@ -1376,9 +1382,13 @@ final class ChartRenderCore: @unchecked Sendable {
         commandBuffer.endCommandBuffer()
 
         if let drawable { queue.waitForDrawable(drawable) }
-        if perfOn {
+        if perfOn || offscreenGPUTime != nil {
             let options = MTL4CommitOptions()
-            options.addFeedbackHandler { feedback in recorder.gpu(feedback.gpuEndTime - feedback.gpuStartTime) }
+            let probe = offscreenGPUTime
+            options.addFeedbackHandler { feedback in
+                if perfOn { recorder.gpu(feedback.gpuEndTime - feedback.gpuStartTime) }
+                probe?(feedback.gpuEndTime - feedback.gpuStartTime)
+            }
             queue.commit([commandBuffer], options: options)
         } else {
             queue.commit([commandBuffer])

@@ -238,6 +238,17 @@ public final class OrderBookHistory: @unchecked Sendable {
         return RestingSize(price: Double(best.bucket) * best.size, size: size, side: side)
     }
 
+    /// The largest order on each side of the newest snapshot.
+    func newestWalls() -> (bid: RestingSize?, ask: RestingSize?) {
+        guard let segment = published.withLockUnchecked({ $0.segments.last }), segment.count > 0 else { return (nil, nil) }
+        var best: [Side: RestingSize] = [:]
+        for (bucket, code) in segment.cells(level: 0, column: segment.count - 1, priceLevel: 0) {
+            guard let (size, side) = Self.decode(code), size > best[side]?.size ?? 0 else { continue }
+            best[side] = RestingSize(price: Double(bucket) * segment.storage.bucketSize, size: size, side: side)
+        }
+        return (best[.bid], best[.ask])
+    }
+
     /// The segments that overlap a time range, and how sizes map to intensity.
     func view(from: Int64, to: Int64) -> (segments: [OrderBookSegment], scale: OrderBookScale) {
         published.withLockUnchecked { p in
@@ -333,19 +344,21 @@ struct SizeHistogram {
     /// The code below which `fraction` of the sizes lie, interpolated inside a bin so it moves smoothly.
     func percentile(_ fraction: Double) -> Float {
         let target = fraction * Double(total)
-        var seen = 0.0
-        for (i, n) in bins.enumerated() where n > 0 {
-            if seen + Double(n) >= target {
-                return Float((Double(i) + (target - seen) / Double(n)) * Double(1 << Self.shift))
+        return bins.withUnsafeBufferPointer { bins in
+            var seen = 0.0, i = 0
+            while i < bins.count {
+                let n = Double(bins[i])
+                if n > 0, seen + n >= target { return Float((Double(i) + (target - seen) / n) * Double(1 << Self.shift)) }
+                seen += n
+                i += 1
             }
-            seen += Double(n)
+            return Float(bins.count << Int(Self.shift))
         }
-        return Float(bins.count << Int(Self.shift))
     }
 
     func scale() -> OrderBookScale {
         guard total > 0 else { return OrderBookScale() }
-        let high = percentile(0.99)
+        let high = percentile(0.98)
         // At least two octaves, so a book of equal sizes isn't stretched into noise.
         return OrderBookScale(low: min(percentile(0.1), high - 1024), high: high)
     }

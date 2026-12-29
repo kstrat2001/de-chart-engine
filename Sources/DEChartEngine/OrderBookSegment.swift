@@ -28,16 +28,19 @@ enum OrderBookPyramid {
     static func cellBound(rows: Int) -> Int { rows + rows / 3 + 2 * levels }
 
     /// Fills levels 1... from level 0, which starts at `cells`.
+    /// Plain while loops here and in the merge: they run per cell, and range iteration is many times slower in debug builds.
     static func build(_ cells: UnsafeMutablePointer<UInt16>, low: Int, rows: Int) {
         guard rows > 0 else { return }
         var source = cells, lo = low, hi = low + rows - 1
         for _ in 1..<levels {
             let target = source + (hi - lo + 1)
             let coarseLow = lo >> 2, coarseHigh = hi >> 2
-            for i in 0...(coarseHigh - coarseLow) { target[i] = 0 }
-            for i in lo...hi {
+            target.update(repeating: 0, count: coarseHigh - coarseLow + 1)
+            var i = lo
+            while i <= hi {
                 let code = source[i - lo], j = (i >> 2) - coarseLow
                 if code & 0x7FFF > target[j] & 0x7FFF { target[j] = code }
+                i += 1
             }
             source = target
             lo = coarseLow
@@ -302,10 +305,14 @@ final class OrderBookSegmentWriter {
         let hi = max(first.low + Int32(first.rows), second.low + Int32(second.rows))
         let rows = Int(hi - lo)
         let cells = storage.cells + cellsUsed
-        for i in 0..<rows { cells[i] = 0 }
+        cells.update(repeating: 0, count: rows)
         for column in [first, second] {
             let from = storage.cells + Int(column.offset), to = cells + Int(column.low - lo)
-            for i in 0..<Int(column.rows) where from[i] & 0x7FFF > to[i] & 0x7FFF { to[i] = from[i] }
+            var i = 0
+            while i < Int(column.rows) {
+                if from[i] & 0x7FFF > to[i] & 0x7FFF { to[i] = from[i] }
+                i += 1
+            }
         }
         OrderBookPyramid.build(cells, low: Int(lo), rows: rows)
         target.pointee = OrderBookColumn(offset: UInt32(cellsUsed), low: lo, rows: UInt32(rows), startMs: first.startMs)

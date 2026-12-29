@@ -25,7 +25,9 @@ final class LookModel {
     init(launch: LaunchOptions) {
         let preset = launch.preset ?? .classic
         series = launch.series ?? preset.series ?? .candles
-        effects = preset.effects
+        var effects = preset.effects
+        if launch.heatmap { effects.setEnabled(true, "heatmap") }
+        self.effects = effects
         presetName = preset.name
         showsEffectsPanel = launch.showsEffects
         focusSection = launch.panelSection

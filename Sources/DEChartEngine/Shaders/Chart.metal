@@ -458,8 +458,8 @@ fragment float4 heatmap_fragment(HeatmapOut in [[stage_in]],
     // the tint keeps blue from turning gray on its way to a warm wall color.
     float4 side = (best & 0x8000) ? h.askColor : h.bidColor;
     float3 color = mix(side.rgb, mix(side.rgb, float3(1.0), 0.45), smoothstep(0.3, 0.75, t));
-    float wall = smoothstep(0.7, 0.92, t) * h.wallColor.a;
+    float wall = smoothstep(0.75, 0.88, t) * h.wallColor.a;
     color = mix(color, h.wallColor.rgb, wall);
-    float alpha = h.opacity * t * mix(side.a, 1.0, wall);
+    float alpha = h.opacity * min(t * 1.15, 1.0) * mix(side.a, 1.0, wall);
     return float4(color * alpha, alpha);
 }

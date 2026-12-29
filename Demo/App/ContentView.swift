@@ -63,8 +63,19 @@ private struct ChartPane: View {
         ChartView(candleBuffer: model.candleBuffer, version: model.candleVersion, viewport: $look.viewport,
                   series: look.series, effects: look.effects, style: look.style,
                   title: "\(model.symbol.displayName) · \(model.interval.rawValue)")
+            .orderBook(model.orderBook.history)
+            .overlay(alignment: .bottomLeading) { if look.effects.isEnabled("heatmap") && !look.cleanCapture { orderBookNote } }
             .overlay(alignment: .bottomLeading) { caption }
             .overlay(alignment: .topTrailing) { if look.showsPerfHUD { ChartPerfHUD().padding(.top, 8).padding(.trailing, 64) } }
+    }
+
+    private var orderBookNote: some View {
+        Text(model.orderBook.note(isLive: model.sourceKind == .live))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .padding(.leading, 12)
+            .padding(.bottom, 26) // above the time labels
+            .allowsHitTesting(false)
     }
 
     @ViewBuilder
