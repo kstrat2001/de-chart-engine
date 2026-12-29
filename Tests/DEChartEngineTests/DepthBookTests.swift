@@ -259,12 +259,32 @@ import Testing
         var scene = DepthScene()
         Self.advance(&scene, nil, Self.inputs(DepthSample.realistic(tick: 0.1, levels: 5_000)))
         #expect(scene.bids.levels.count <= Int(Self.size.x) && scene.bids.levels.count > 200)
-        #expect(scene.bids.glowLevels.count < scene.bids.levels.count && !scene.bids.glowLevels.isEmpty)
+        #expect(scene.bids.glow.count < scene.bids.levels.count / 2 && scene.bids.glow.count > 20)
         // Grouping loses no size.
-        #expect(scene.bids.glowLevels.last?.z == scene.bids.levels.last?.z)
+        #expect(scene.bids.glow.last?.z == scene.bids.levels.last?.z)
         var small = DepthScene()
         Self.advance(&small, nil, Self.inputs(DepthSample.realistic(levels: 100)))
-        #expect(small.bids.levels.count == 100 && small.bids.glowLevels.isEmpty)
+        #expect(small.bids.levels.count == 100 && small.bids.glow.count <= 200)
+    }
+}
+
+@Suite struct DepthGlowPointsTests {
+    private func points(_ levels: [(Double, Double)], bucket: Double, step: Double) -> [SIMD2<Float>] {
+        var result: [SIMD4<Float>] = []
+        DepthBlend(settledOn: DepthBook(DepthSample.book(bids: [], asks: levels)).asks).glowPoints(base: 100, bucket: bucket, step: step, into: &result)
+        return result.map { SIMD2($0.x, $0.z) }
+    }
+
+    @Test func highStepsAndLongTreadsKeepTheirCorners() {
+        // The first riser; two low steps close together; a high one; a long tread; low steps to the end, one across a multiple of 5.
+        let asks = [(101.0, 1.0), (102, 1), (103, 1), (104, 50), (120, 1), (124, 1), (126, 1)]
+        #expect(points(asks, bucket: 5, step: 4) == [[1, 0], [1, 1], [3, 3], [4, 3], [4, 53], [20, 53], [20, 54], [25, 55], [26, 56]])
+        // Every corner, when nothing is small.
+        #expect(points(asks, bucket: 0.5, step: 0.5).count == 14)
+        // One more level on the slope moves none of its points.
+        #expect(points(asks + [(125.5, 0)], bucket: 5, step: 4) == points(asks, bucket: 5, step: 4))
+        #expect(points([], bucket: 5, step: 4).isEmpty)
+        #expect(points([(101, 1)], bucket: 5, step: 4) == [[1, 0], [1, 1]])
     }
 }
 
