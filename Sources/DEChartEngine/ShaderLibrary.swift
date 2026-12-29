@@ -69,7 +69,8 @@ enum ShaderLibrary {
         "line_vertex", "line_fragment",
         "composite_vertex", "composite_fragment",
         "grid_vertex", "grid_fragment",
-        "depth_fill_vertex", "depth_line_vertex",
+        "depth_fill_vertex", "depth_line_vertex", "depth_line_fragment",
+        "depth_glow_vertex", "depth_glow_fragment", "depth_light_fragment",
         "heatmap_vertex", "heatmap_fragment",
     ]
 

@@ -57,7 +57,14 @@ import Testing
                 _ = image.cgImage
                 labels.append(CACurrentMediaTime() - t0)
             }
-            print("TIMING main thread levels=\(levels): set book \(Self.ms(Self.median(assign))) ms, labels rasterized on the CPU \(Self.ms(Self.median(labels))) ms")
+            let spoken = DepthSpokenValue()
+            var describe: [Double] = []
+            for i in 0..<100 {
+                let t0 = CACurrentMediaTime()
+                _ = spoken.text(for: books[i % 8])
+                describe.append(CACurrentMediaTime() - t0)
+            }
+            print("TIMING main thread levels=\(levels): set book \(Self.ms(Self.median(assign))) ms, VoiceOver text \(Self.ms(Self.median(describe))) ms, labels rasterized on the CPU \(Self.ms(Self.median(labels))) ms")
         }
     }
 }
