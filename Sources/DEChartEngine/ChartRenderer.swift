@@ -75,6 +75,7 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public static let pixelFormat = ChartRenderCore.pixelFormat
 
     let core: ChartRenderCore
+    lazy var shaderRegistry = ChartShaderRegistry(core: core)
     private var displayLink: ChartDisplayLinkDriver?
 
     public override init() {
@@ -180,6 +181,9 @@ struct RenderInputs: Sendable {
     var lineValues: [Double]?
     var series: ChartSeries = .candles
     var effects: ChartEffects = .standard
+    /// Custom effects that are ready to draw; the version changes with the list.
+    var shaders: [CompiledChartShader] = []
+    var shaderVersion = 0
     var viewport = ChartViewport()
     var style = ChartStyle()
     var dataVersion = 0
@@ -408,6 +412,8 @@ final class ChartRenderCore: @unchecked Sendable {
     private var lineRanges = RangeIndex()
     private var volumeRanges = RangeIndex()
     private var grid: (key: GridKey, lines: [GridLineInstance])?
+    /// Created with the first custom effect.
+    private(set) var shaderPasses: ChartShaderPasses?
 
     init(
         useInMemoryShaderCache: Bool = true,
@@ -917,6 +923,8 @@ final class ChartRenderCore: @unchecked Sendable {
         var gridOffset: Int
         var hasPriceLine: Bool
         var drawFill: Bool
+        /// Set only when there are custom effects.
+        var price: ChartShaderPrice?
     }
 
     struct Timing {
@@ -1057,6 +1065,19 @@ final class ChartRenderCore: @unchecked Sendable {
             }
         }
 
+        // What custom effects know about the newest price: the drawn values, so an effect moves with the easing candle.
+        var price: ChartShaderPrice?
+        if !state.shaders.isEmpty {
+            if state.lineValues == nil, let i = candles.indices.last {
+                let drawn = live && animate ? animator.displayed[i] : nil
+                price = ChartShaderPrice(open: drawn?.x ?? candles[i].open, close: drawn?.w ?? candles[i].close,
+                                         index: i, lo: lo, hi: hi, range: shownRange)
+            } else if line.count >= 2 {
+                price = ChartShaderPrice(open: line[line.count - 2], close: line[line.count - 1],
+                                         index: line.count - 1, lo: lo, hi: hi, range: shownRange)
+            }
+        }
+
         // Volume histogram: enabled when both ChartStyle.volume and the "volume" effect allow it.
         let volumeEnabled = style.volume.enabled && effects.isEnabled("volume")
         let rawVolHeight = style.volume.heightFraction != VolumeStyle.defaultHeightFraction
@@ -1148,7 +1169,7 @@ final class ChartRenderCore: @unchecked Sendable {
         return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line, volumeBuffer: data.volume,
                      candleRange: candleRange, lineRange: lineRange, volumeRange: volumeRange,
                      gridCount: slotGridCount[slot], gridOffset: gridOffset, hasPriceLine: hasPriceLine,
-                     drawFill: lineUniforms.fillTopAlpha > 0.001)
+                     drawFill: lineUniforms.fillTopAlpha > 0.001, price: price)
     }
 
     /// Records the frame's draws through API-neutral closures, shared by the Metal 4 and simulator paths.
@@ -1226,6 +1247,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let bg = state.style.background
         let clear = MTLClearColor(red: bg.x, green: bg.y, blue: bg.z, alpha: bg.w)
         let viewport = MTLViewport(originX: 0, originY: 0, width: size.width, height: size.height, znear: 0, zfar: 1)
+        let effectsPlan = planShaders(state: state, frame: frame, output: texture, scale: scale, time: time, slot: slot)
 
         #if targetEnvironment(simulator)
         guard let commandBuffer = queue.makeCommandBuffer() else { return false }
@@ -1253,7 +1275,7 @@ final class ChartRenderCore: @unchecked Sendable {
 
         // Pass 2: grid, fill, volume, candles, price line on the drawable, then composite the line layer.
         let pass = MTLRenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].texture = effectsPlan?.chartTarget ?? texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = clear
@@ -1276,6 +1298,7 @@ final class ChartRenderCore: @unchecked Sendable {
                         draw: { encoder.drawPrimitives(type: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
             encoder.endEncoding()
         }
+        if let effectsPlan { shaderPasses?.encodeRemainingPasses(effectsPlan, commandBuffer: commandBuffer) }
         if let drawable {
             presentHook?()
             commandBuffer.present(drawable)
@@ -1293,7 +1316,7 @@ final class ChartRenderCore: @unchecked Sendable {
         commandBuffer.beginCommandBuffer(allocator: allocator)
 
         let pass = MTL4RenderPassDescriptor()
-        pass.colorAttachments[0].texture = texture
+        pass.colorAttachments[0].texture = effectsPlan?.chartTarget ?? texture
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         pass.colorAttachments[0].clearColor = clear
@@ -1318,8 +1341,10 @@ final class ChartRenderCore: @unchecked Sendable {
             encodeDraws(frame, pipelines: pipelines,
                         setPipeline: { encoder.setRenderPipelineState($0) },
                         draw: { encoder.drawPrimitives(primitiveType: $0, vertexStart: $1, vertexCount: $2, instanceCount: $3, baseInstance: $4) })
+            if let effectsPlan { shaderPasses?.finishChartPass(effectsPlan, encoder: encoder) }
             encoder.endEncoding()
         }
+        if let effectsPlan { shaderPasses?.encodeRemainingPasses(effectsPlan, commandBuffer: commandBuffer, lineLayer: layer) }
         commandBuffer.endCommandBuffer()
 
         if let drawable { queue.waitForDrawable(drawable) }
@@ -1342,6 +1367,23 @@ final class ChartRenderCore: @unchecked Sendable {
             notifyFirstFrameIfNeeded()
         }
         return true
+    }
+
+    /// The custom effects to draw in this frame, or nil. Charts without any skip all of it.
+    private func planShaders(state: RenderInputs, frame: Frame?, output: any MTLTexture, scale: Float, time: Float, slot: Int) -> ChartShaderPasses.Plan? {
+        guard !state.shaders.isEmpty || shaderPasses != nil, let device, let queue, let frameEvent else { return nil }
+        if shaderPasses == nil {
+            #if targetEnvironment(simulator)
+            _ = queue
+            shaderPasses = ChartShaderPasses(device: device, slots: Self.framesInFlight)
+            #else
+            shaderPasses = ChartShaderPasses(device: device, slots: Self.framesInFlight, addResidencySet: { queue.addResidencySet($0) })
+            #endif
+        }
+        let input = ChartShaderInput(size: SIMD2(Float(output.width), Float(output.height)), scale: scale, time: time,
+                                     background: SIMD4<Float>(state.style.background), price: frame?.price)
+        return shaderPasses?.plan(shaders: state.shaders, version: state.shaderVersion, effects: state.effects, input: input,
+                                  output: output, slot: slot, frame: frameNumber + 1, completed: frameEvent.signaledValue)
     }
 
     private func notifyFirstFrameIfNeeded() {
