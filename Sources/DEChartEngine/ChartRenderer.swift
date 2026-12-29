@@ -450,7 +450,7 @@ final class ChartRenderCore: @unchecked Sendable {
     deinit {
         #if !targetEnvironment(simulator)
         // The residency set holds the buffers and textures.
-        frameEvent?.keepAlive([queue, residencySet, pipelines, shaderPasses, layerTexture, commandBuffer, allocators], until: frameNumber)
+        frameEvent?.keepAlive([queue, residencySet, pipelines, heatmapPipeline, shaderPasses, layerTexture, commandBuffer, allocators], until: frameNumber)
         #endif
     }
 
