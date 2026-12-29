@@ -189,14 +189,27 @@ import os
 
     /// The price and size lines follow the camera in every slot, not only in the one that draws first.
     @Test func gridLinesFollowTheView() throws {
-        let renderer = try plain(Self.simple)
-        renderer.effects.setEnabled(true, "grid")
-        for _ in 0..<4 { _ = renderer.snapshot(width: 400, height: 300) }
-        renderer.visibleRange = 0.013
-        let fresh = try plain(Self.simple, range: 0.013)
-        fresh.effects.setEnabled(true, "grid")
-        let expected = try ChartRendererTests.pixels(try #require(fresh.snapshot(width: 400, height: 300)))
-        for _ in 0..<4 { #expect(try ChartRendererTests.pixels(try #require(renderer.snapshot(width: 400, height: 300))) == expected) }
+        func withGrid(_ range: Double) throws -> DepthChartRenderer {
+            let renderer = try plain(Self.simple, range: range)
+            renderer.effects.setEnabled(true, "grid")
+            return renderer
+        }
+        func draw(_ renderer: DepthChartRenderer) throws -> [UInt8] {
+            try ChartRendererTests.pixels(try #require(renderer.snapshot(width: 1200, height: 300)))
+        }
+        func lines(_ renderer: DepthChartRenderer) throws -> [Float] {
+            let state = DepthFrameState()
+            renderer.frameState = state
+            _ = try draw(renderer)
+            let frame = try #require(state.frame)
+            return DepthRenderCore.gridLines(frame, effects: renderer.effects, size: [1200, 300], scale: 2).map(\.rect.x)
+        }
+        let renderer = try withGrid(0.03)
+        #expect(try lines(renderer) != lines(withGrid(0.021)))
+        for _ in 0..<4 { _ = try draw(renderer) }
+        renderer.visibleRange = 0.021
+        let expected = try draw(withGrid(0.021))
+        for _ in 0..<4 { #expect(try draw(renderer) == expected) }
     }
 
     /// Grouping thousands of levels moves the line by two pixels at most, and leaves the glow around it as it was.
