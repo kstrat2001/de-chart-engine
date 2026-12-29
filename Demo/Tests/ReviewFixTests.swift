@@ -119,11 +119,11 @@ private func candle(_ i: Int, close: Double = 100) -> Candle {
         look.load(custom)
         let ids = look.allPresets.map(\.id)
         #expect(Set(ids).count == ids.count)
-        #expect(look.allPresets.count == ChartPreset.builtIn.count)
+        #expect(look.allPresets.count == DemoShaders.allPresets.count)
         look.load(ChartPreset(name: "Mine", series: .line, effects: .standard))
-        #expect(look.allPresets.count == ChartPreset.builtIn.count + 1)
+        #expect(look.allPresets.count == DemoShaders.allPresets.count + 1)
         look.load(ChartPreset(name: "Mine", series: .candles, effects: .standard))
-        #expect(look.allPresets.count == ChartPreset.builtIn.count + 1)
+        #expect(look.allPresets.count == DemoShaders.allPresets.count + 1)
     }
 
     @Test func editedClearsThePresetName() {
