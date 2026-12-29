@@ -301,6 +301,7 @@ import Testing
         #expect(Self.at(try pixels(renderer), 9, 9)[0] == 51)
         await renderer.prepareShaders()
         #expect(Self.at(try pixels(renderer), 9, 9)[0] == 153)
+        #expect(ChartShaderCompiler.cacheCount <= 3) // 0.4 was replaced before its turn, so it was never compiled
         renderer.shaders = [fill("oops")]
         let failed = await renderer.prepareShaders()
         #expect(failed.first?.error?.reason == .compileFailed)

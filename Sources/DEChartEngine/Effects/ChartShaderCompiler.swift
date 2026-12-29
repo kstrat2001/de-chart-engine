@@ -335,6 +335,9 @@ enum ChartShaderCompiler {
             for (i, format) in formats.enumerated() { d.colorAttachments[i].pixelFormat = format }
             return try device.makeRenderPipelineState(descriptor: d)
         case .tile:
+            #if targetEnvironment(simulator)
+            throw RendererError.setup("Metal 4 isn't available in the simulator")
+            #else
             func function(_ name: String) -> MTL4LibraryFunctionDescriptor {
                 let f = MTL4LibraryFunctionDescriptor()
                 f.library = library
@@ -350,6 +353,7 @@ enum ChartShaderCompiler {
                 if i > 0 { d.colorAttachments[i].writeMask = [] }
             }
             return try device.makeCompiler(descriptor: MTL4CompilerDescriptor()).makeRenderPipelineState(descriptor: d)
+            #endif
         }
     }
 
@@ -359,12 +363,16 @@ enum ChartShaderCompiler {
             guard let function = library.makeFunction(name: "dechart_halve") else { throw RendererError.setup("dechart_halve") }
             return try device.makeComputePipelineState(function: function)
         case .tile:
+            #if targetEnvironment(simulator)
+            throw RendererError.setup("Metal 4 isn't available in the simulator")
+            #else
             let function = MTL4LibraryFunctionDescriptor()
             function.library = library
             function.name = "dechart_halve"
             let d = MTL4ComputePipelineDescriptor()
             d.computeFunctionDescriptor = function
             return try device.makeCompiler(descriptor: MTL4CompilerDescriptor()).makeComputePipelineState(descriptor: d)
+            #endif
         }
     }
 

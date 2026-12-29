@@ -88,7 +88,9 @@ final class ChartShaderPasses {
     private var active: [(shader: CompiledChartShader, values: [SIMD4<Float>])] = []
 
     private var residencySet: (any MTLResidencySet)?
+    #if !targetEnvironment(simulator)
     private var argumentTable: (any MTL4ArgumentTable)?
+    #endif
 
     /// `queue` receives a residency set for the effects' textures and buffers. Not needed for the classic backend.
     init?(device: any MTLDevice, backend: ChartShaderBackend = .current, slots: Int, addResidencySet: (any MTLResidencySet) -> Void = { _ in }) {
@@ -96,6 +98,7 @@ final class ChartShaderPasses {
         self.backend = backend
         buffers = Array(repeating: nil, count: slots)
         slotShaders = Array(repeating: [], count: slots)
+        #if !targetEnvironment(simulator)
         if backend == .tile {
             let table = MTL4ArgumentTableDescriptor()
             table.maxBufferBindCount = 2
@@ -106,6 +109,7 @@ final class ChartShaderPasses {
             self.residencySet = residencySet
             addResidencySet(residencySet)
         }
+        #endif
     }
 
     var isHoldingTextures: Bool { !frames.isEmpty || soft != nil }
@@ -241,6 +245,7 @@ final class ChartShaderPasses {
 
     var retiredCount: Int { retired.count }
 
+    #if !targetEnvironment(simulator)
     // MARK: Metal 4
 
     /// Draws the effects that belong to the chart's own pass. Call last, before ending the encoder.
@@ -323,6 +328,7 @@ final class ChartShaderPasses {
     private static func viewport(_ texture: any MTLTexture) -> MTLViewport {
         MTLViewport(originX: 0, originY: 0, width: Double(texture.width), height: Double(texture.height), znear: 0, zfar: 1)
     }
+    #endif
 
     private static func groups(for texture: any MTLTexture) -> MTLSize {
         MTLSize(width: (texture.width + halveGroup.width - 1) / halveGroup.width, height: (texture.height + halveGroup.height - 1) / halveGroup.height, depth: 1)
