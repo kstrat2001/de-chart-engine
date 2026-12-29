@@ -1,7 +1,7 @@
 import SwiftUI
 import simd
 
-/// What the crosshair reads: the same distance from the mid price on both sides of the book.
+/// What the crosshair reads: the price under the pointer, and the one as far from the mid price on the other side of the book.
 struct DepthReading: Equatable {
     struct Side: Equatable {
         var price: Double
@@ -9,7 +9,8 @@ struct DepthReading: Equatable {
         var size: Double
         /// Distance from the mid price; negative below it. Nil when the mid is zero.
         var fraction: Double?
-        /// Where to mark the drawn curve, 0...1 from the left and from the bottom.
+        /// Where to mark the drawn curve, 0...1 from the left and from the bottom. While the view follows a moved mid price,
+        /// the mirrored side can lie outside.
         var x: Double
         var y: Double
     }
@@ -20,16 +21,16 @@ struct DepthReading: Equatable {
 
     init?(x: Double, frame: DepthFrame) {
         guard x.isFinite, (0...1).contains(x), let book = frame.book, let mid = book.mid else { return nil }
-        let distance = abs(frame.price(atX: x) - frame.center)
+        // The mid of the newest book, which the center of the view may still be on its way to.
+        let pointed = frame.price(atX: x), distance = abs(pointed - mid)
+        isOnBid = pointed < mid
         func side(_ levels: DepthSide, _ blend: DepthBlend, sign: Double) -> Side {
             let price = mid + sign * distance
             return Side(price: price, size: levels.cumulative(at: price), fraction: mid == 0 ? nil : sign * distance / abs(mid),
-                        x: frame.xFraction(frame.center + sign * distance),
-                        y: frame.yFraction(blend.drawnCumulative(at: frame.center + sign * distance, progress: frame.progress)))
+                        x: frame.xFraction(price), y: frame.yFraction(blend.drawnCumulative(at: price, progress: frame.progress)))
         }
         bid = side(book.bids, frame.bids, sign: -1)
         ask = side(book.asks, frame.asks, sign: 1)
-        isOnBid = x < 0.5
     }
 }
 
@@ -101,7 +102,7 @@ struct DepthOverlay: View {
     // MARK: Crosshair
 
     private func drawCrosshair(_ context: inout GraphicsContext, _ size: CGSize, _ baseline: Double, _ reading: DepthReading) {
-        for (side, tint, isActive) in [(reading.bid, style.bid, reading.isOnBid), (reading.ask, style.ask, !reading.isOnBid)] {
+        for (side, tint, isActive) in [(reading.bid, style.bid, reading.isOnBid), (reading.ask, style.ask, !reading.isOnBid)] where (0...1).contains(side.x) {
             let x = side.x * size.width, y = size.height * (1 - side.y)
             var line = Path()
             line.move(to: CGPoint(x: x, y: y))
@@ -143,7 +144,7 @@ struct DepthOverlay: View {
                      at: CGPoint(x: size.width / 2, y: 10), anchor: .top)
         if let spread = book.spread {
             let relative = mid == 0 ? "" : "  \(DepthFormat.percent(spread / abs(mid)).dropFirst(spread < 0 ? 0 : 1))"
-            context.draw(Text("Spread \(DepthFormat.price(spread, digits: priceDigits))\(relative)").font(Self.small).foregroundStyle(Self.axisColor),
+            context.draw(Text("Spread \(DepthFormat.spread(spread, digits: priceDigits))\(relative)").font(Self.small).foregroundStyle(Self.axisColor),
                          at: CGPoint(x: size.width / 2, y: 34), anchor: .top)
         }
     }

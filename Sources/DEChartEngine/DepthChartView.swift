@@ -19,6 +19,7 @@ public struct DepthChartView: View {
     @State private var frameState = DepthFrameState()
     @State private var pointer = CrosshairState()
     @State private var magnifyStart: Double?
+    @State private var spoken = DepthSpokenValue()
 
     /// - Parameters:
     ///   - book: the newest snapshot; the chart eases to it. Nil or an empty book clears the chart.
@@ -73,8 +74,11 @@ public struct DepthChartView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel("Order book depth")
-        .accessibilityValue(DepthSummary(frameState: frameState, book: book).text)
+        .accessibilityValue(spokenValue)
     }
+
+    /// What VoiceOver reads. It comes from the given book, not from the drawn frame, which is always a little behind.
+    var spokenValue: String { spoken.text(for: book) }
 
     /// The range on screen, which is the fitted one until the first zoom.
     private var currentRange: Double? {
@@ -92,11 +96,20 @@ enum DepthZoom {
     }
 }
 
-/// VoiceOver's description, from the book the render thread already validated when it is the current one.
-private struct DepthSummary {
-    let frameState: DepthFrameState
-    let book: OrderBookSnapshot?
-    var text: Text { Text(frameState.frame?.book?.summary ?? (book == nil ? "No data" : "Loading")) }
+/// Describes a book for VoiceOver, once per book: the view's body also runs for every step of a zoom.
+@MainActor
+final class DepthSpokenValue {
+    private var book: OrderBookSnapshot?
+    private var text = "No data"
+    private(set) var descriptions = 0
+
+    func text(for book: OrderBookSnapshot?) -> String {
+        guard book != self.book else { return text }
+        self.book = book
+        text = book.map { DepthBook($0).summary } ?? "No data"
+        descriptions += 1
+        return text
+    }
 }
 
 /// Follows the render thread: redraws when the picture or the pointer moved, never on a timer.
