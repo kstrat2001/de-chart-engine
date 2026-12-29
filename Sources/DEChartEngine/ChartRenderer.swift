@@ -201,7 +201,7 @@ struct RenderInputs: Sendable {
 /// waits until the previous driver of that layer has invalidated its link, so two links never drive one layer.
 final class ChartDisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate, @unchecked Sendable {
     let layer: CAMetalLayer
-    private let core: ChartRenderCore
+    private let core: any DisplayLinkFrameSource
     private let link: CAMetalDisplayLink
     private let thread: Thread
 
@@ -225,7 +225,7 @@ final class ChartDisplayLinkDriver: NSObject, CAMetalDisplayLinkDelegate, @unche
     private struct LayerRef: @unchecked Sendable { weak var layer: CAMetalLayer?; var driver: ChartDisplayLinkDriver? }
     private static let owners = OSAllocatedUnfairLock(initialState: [LayerRef]())
 
-    init(core: ChartRenderCore, layer: CAMetalLayer, maximumFPS: Int) {
+    init(core: any DisplayLinkFrameSource, layer: CAMetalLayer, maximumFPS: Int) {
         self.core = core
         self.layer = layer
         link = CAMetalDisplayLink(metalLayer: layer)
@@ -356,7 +356,7 @@ final class ChartRenderCore: @unchecked Sendable {
         var grid: any MTLRenderPipelineState
     }
 
-    private enum Blend { case off, over, max }
+    enum Blend { case off, over, max }
 
     private let inputs = OSAllocatedUnfairLock(initialState: RenderInputs())
     private let renderLock = NSLock()
@@ -497,14 +497,16 @@ final class ChartRenderCore: @unchecked Sendable {
             self.commandBuffer = commandBuffer
             #endif
             let tPipe0 = CACurrentMediaTime()
-            let (builtPipelines, archiveHit, archivePath) = try makePipelines(
+            let (states, archiveHit, archivePath) = try Self.makePipelines(
+                Self.pipelineSpecs,
                 device: device,
                 library: loaded.library,
                 fingerprint: loaded.fingerprint,
                 cacheDirectory: pipelineCacheDirectory
             )
             let pipeMs = (CACurrentMediaTime() - tPipe0) * 1000.0
-            pipelines = builtPipelines
+            pipelines = Pipelines(candle: states[0], volume: states[1], fill: states[2], line: states[3],
+                                  composite: states[4], grid: states[5])
             shaderDiagnostics = ChartShaderDiagnostics(
                 source: loaded.source,
                 libraryLoadMs: libMs,
@@ -519,12 +521,24 @@ final class ChartRenderCore: @unchecked Sendable {
         }
     }
 
-    private func makePipelines(
+    /// In the order of the fields of Pipelines.
+    private static let pipelineSpecs = [
+        PipelineSpec("candles", "candle_vertex", "candle_fragment", .over, .off),
+        PipelineSpec("volume", "volume_vertex", "candle_fragment", .over, .off),
+        PipelineSpec("fill", "fill_vertex", "fill_fragment", .over, .off),
+        PipelineSpec("line", "line_vertex", "line_fragment", .off, .max),
+        PipelineSpec("composite", "composite_vertex", "composite_fragment", .over, .off),
+        PipelineSpec("grid", "grid_vertex", "grid_fragment", .over, .off),
+    ]
+
+    /// Builds one pipeline per spec, through the on-disk archive for this fingerprint. Shared with DepthRenderCore.
+    static func makePipelines(
+        _ specs: [PipelineSpec],
         device: any MTLDevice,
         library: any MTLLibrary,
         fingerprint: String,
         cacheDirectory: URL?
-    ) throws -> (Pipelines, Bool, String?) {
+    ) throws -> ([any MTLRenderPipelineState], Bool, String?) {
         let archiveURL = cacheDirectory.map {
             ShaderLibrary.pipelineArchiveURL(
                 directory: $0,
@@ -566,7 +580,7 @@ final class ChartRenderCore: @unchecked Sendable {
             }
             // Simulator: the line pass renders only into the layer texture (attachment 0), and every
             // other pipeline uses attachment 0 only. Device keeps attachment 1 as the tile-memory layer.
-            let attachments: [(MTLPixelFormat, Blend)] = name == "line"
+            let attachments: [(MTLPixelFormat, Blend)] = blend0 == .off
                 ? [(Self.layerFormat, blend1)]
                 : [(Self.pixelFormat, blend0)]
             for (i, (format, blend)) in attachments.enumerated() {
@@ -592,13 +606,7 @@ final class ChartRenderCore: @unchecked Sendable {
             }
             return try device.makeRenderPipelineState(descriptor: d)
         }
-        let result = Pipelines(
-            candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
-            volume: try make("volume", "volume_vertex", "candle_fragment", .over, .off),
-            fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
-            line: try make("line", "line_vertex", "line_fragment", .off, .max),
-            composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
-            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+        let result = try specs.map { try make($0.name, $0.vertex, $0.fragment, $0.blend0, $0.blend1) }
         if shouldSerialize, let binaryArchive, let archiveURL {
             let dir = archiveURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -684,13 +692,7 @@ final class ChartRenderCore: @unchecked Sendable {
             }
             return try compiler.makeRenderPipelineState(descriptor: d, compilerTaskOptions: taskOptions)
         }
-        let result = Pipelines(
-            candle: try make("candles", "candle_vertex", "candle_fragment", .over, .off),
-            volume: try make("volume", "volume_vertex", "candle_fragment", .over, .off),
-            fill: try make("fill", "fill_vertex", "fill_fragment", .over, .off),
-            line: try make("line", "line_vertex", "line_fragment", .off, .max),
-            composite: try make("composite", "composite_vertex", "composite_fragment", .over, .off),
-            grid: try make("grid", "grid_vertex", "grid_fragment", .over, .off))
+        let result = try specs.map { try make($0.name, $0.vertex, $0.fragment, $0.blend0, $0.blend1) }
         if let serializer, let archiveURL {
             let dir = archiveURL.deletingLastPathComponent()
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -762,15 +764,7 @@ final class ChartRenderCore: @unchecked Sendable {
         let state = inputs.withLock { $0 }
         guard render(to: texture, state: state, scale: scale, time: time, drawable: nil, animated: animated, timing: &timing, presentHook: nil),
               frameNumber == target, frameEvent.wait(untilSignaledValue: target, timeoutMS: 10_000) else { return nil }
-
-        let bytesPerRow = width * 4
-        var bytes = [UInt8](repeating: 0, count: bytesPerRow * height)
-        texture.getBytes(&bytes, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
-        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
-        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: bytesPerRow,
-                       space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                       bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
-                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        return Self.image(from: texture)
     }
 
     // MARK: Data upload

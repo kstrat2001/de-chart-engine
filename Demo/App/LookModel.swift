@@ -16,6 +16,8 @@ final class LookModel {
     var showsCaptions: Bool
     /// Frame timing HUD (--perf or Cmd-Shift-P).
     var showsPerfHUD: Bool
+    /// The order book's depth chart under the candles (--depth or Cmd-D).
+    var showsDepth: Bool
     /// The panel section to scroll to ("top" or an effect id). The showcase sets it as the tour moves between effects.
     var focusSection: String?
     var caption: String?
@@ -33,6 +35,7 @@ final class LookModel {
         focusSection = launch.panelSection
         cleanCapture = launch.clean
         showsPerfHUD = launch.perf
+        showsDepth = launch.depth
         showsCaptions = launch.captions
     }
 

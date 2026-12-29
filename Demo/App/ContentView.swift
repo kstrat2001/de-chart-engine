@@ -33,7 +33,13 @@ struct ContentView: View {
                     .allowsHitTesting(panelVisible)
                     .overlay(alignment: .trailing) { if panelVisible { Rectangle().fill(.white.opacity(0.1)).frame(width: 1) } }
                 // Its own view, so chart data, effects and viewport changes don't re-evaluate this body.
-                ChartPane(model: model, look: look, playback: playback)
+                VStack(spacing: 0) {
+                    ChartPane(model: model, look: look, playback: playback)
+                    if look.showsDepth {
+                        Divider()
+                        DepthPane(model: model, look: look)
+                    }
+                }
             }
             .animation(.smooth(duration: 0.35), value: panelVisible)
         }
@@ -159,6 +165,11 @@ private struct Toolbar: View {
             }
             .toggleStyle(.button)
             .help("Play the loaded history back")
+
+            Toggle(isOn: $look.showsDepth) { Image(systemName: "chart.line.downtrend.xyaxis") }
+                .toggleStyle(.button)
+                .help("Depth chart (⌘D)")
+                .accessibilityLabel("Depth chart")
 
             Spacer()
 

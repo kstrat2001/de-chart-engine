@@ -291,6 +291,91 @@ fragment LayerOut line_fragment(LineOut in [[stage_in]], constant LineUniforms &
     return out;
 }
 
+// MARK: Depth chart (one instance per price level, best price first; each side is a draw of its own)
+//
+// ChartUniforms is the camera here too: x is price, y is cumulative size. Each level draws the riser at its price
+// and the tread to the next one. The line and fill reuse line_fragment and fill_fragment with per-side LineUniforms.
+
+struct DepthUniforms {
+    float blend;    // 0: the curve that was on screen, 1: the newest book
+    float edge;     // where the last tread ends, relative price past the edge of the view
+    float snap;     // 1 aligns the line to whole pixels, for a chart at rest
+    float _pad0;
+    uint count;     // levels in the buffer
+    uint chords;    // 1: straight lines from step to step instead of risers and treads, for the glow of a dense book
+    uint _pad2;
+    uint _pad3;
+};
+
+static inline float depthCumulative(float4 level, constant DepthUniforms &du) {
+    return mix(level.y, level.z, du.blend); // price, cumulative size before, cumulative size after
+}
+
+static inline float2 depthToPx(float price, float cumulative, constant ChartUniforms &u) {
+    float2 p = float2((price - u.xLo) / (u.xHi - u.xLo), (cumulative - u.yLo) / (u.yHi - u.yLo)) * u.viewportSize;
+    // Far-off levels only need to land outside the view, at a distance the line's SDF stays exact for.
+    return clamp(p, float2(-1000.0), u.viewportSize + 1000.0);
+}
+
+static inline float depthNextPrice(uint iid, const device float4 *levels, constant DepthUniforms &du) {
+    return iid + 1 < du.count ? levels[iid + 1].x : du.edge;
+}
+
+vertex FillOut depth_fill_vertex(uint vid [[vertex_id]],
+                                 uint iid [[instance_id]],
+                                 constant ChartUniforms &u [[buffer(0)]],
+                                 const device float4 *levels [[buffer(1)]],
+                                 constant DepthUniforms &du [[buffer(2)]])
+{
+    float2 q = quadCorner(vid);
+    float price = q.x > 0.5 ? depthNextPrice(iid, levels, du) : levels[iid].x;
+    float2 p = depthToPx(price, q.y > 0.5 ? depthCumulative(levels[iid], du) : 0.0, u);
+    FillOut out;
+    out.position = toClip(p, u.viewportSize);
+    out.y = p.y;
+    return out;
+}
+
+vertex LineOut depth_line_vertex(uint vid [[vertex_id]],
+                                 uint iid [[instance_id]],
+                                 constant ChartUniforms &u [[buffer(0)]],
+                                 const device float4 *levels [[buffer(1)]],
+                                 constant DepthUniforms &du [[buffer(2)]],
+                                 constant LineUniforms &lu [[buffer(3)]])
+{
+    float price = levels[iid].x;
+    float after = depthCumulative(levels[iid], du);
+    bool riser = vid < 6;
+    float before = iid > 0 ? depthCumulative(levels[iid - 1], du) : 0.0;
+    float next = depthNextPrice(iid, levels, du);
+    bool chord = du.chords != 0 && iid + 1 < du.count;
+    float2 a = depthToPx(price, riser ? before : after, u);
+    float2 b = depthToPx(riser && !chord ? price : next, after, u);
+
+    // Between the best prices of two books, levels grow from nothing or shrink to it. They get a line only while they
+    // stand clear of the bottom edge, or a flat one would flash up along it. Levels in both books always have theirs.
+    float2 ends = levels[iid].yz * u.viewportSize.y / (u.yHi - u.yLo);
+    bool stands = min(ends.x, ends.y) > 0.0 || mix(ends.x, ends.y, du.blend) > min(1.0, max(ends.x, ends.y) * 0.5);
+
+    LineOut out;
+    if (!stands || (chord && !riser)) { // a chord needs one segment, not two
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.px = out.a = out.b = float2(0.0);
+        return out;
+    }
+
+    // Centers sit on pixel edges for an even width and on pixel centers for an odd one.
+    float2 offset = fract(lu.halfWidth);
+    a = mix(a, round(a - offset) + offset, du.snap);
+    b = mix(b, round(b - offset) + offset, du.snap);
+
+    out.px = mix(min(a, b) - lu.extent, max(a, b) + lu.extent, quadCorner(vid));
+    out.position = toClip(out.px, lu.viewportSize);
+    out.a = a;
+    out.b = b;
+    return out;
+}
+
 // MARK: Composite the line layer over the frame (programmable blending reads the layer in tile memory)
 
 struct CompositeOut {

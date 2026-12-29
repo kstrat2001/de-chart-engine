@@ -45,6 +45,8 @@ struct DEChartApp: App {
                     look.showsEffectsPanel.toggle()
                 }
                 .keyboardShortcut("e")
+                Toggle("Depth Chart", isOn: $look.showsDepth)
+                    .keyboardShortcut("d")
                 Toggle("Hide Controls", isOn: $look.cleanCapture)
                     .keyboardShortcut("h", modifiers: [.command, .shift])
                 Toggle("Captions", isOn: $look.showsCaptions)
@@ -69,6 +71,7 @@ struct DEChartApp: App {
 ///     --captions               show step captions during the showcase
 ///     --snapshot <file.png>    render offscreen once data loads, write a PNG, quit
 ///     --playback-speed <x>     play the loaded history back at x times market speed
+///     --depth                  show the order book's depth chart under the candles
 ///     --perf                   show the performance HUD and log frame timing every two seconds
 ///     --front                  float the window above others without taking focus (macOS)
 struct LaunchOptions {
@@ -86,6 +89,7 @@ struct LaunchOptions {
     var perf = false
     var front = false
     var playbackSpeed: Double?
+    var depth = false
 
     init(arguments: [String]) {
         func value(_ flag: String) -> String? {
@@ -120,6 +124,7 @@ struct LaunchOptions {
         perf = arguments.contains("--perf")
         front = arguments.contains("--front")
         playbackSpeed = value("--playback-speed").flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        depth = arguments.contains("--depth")
     }
 }
 
