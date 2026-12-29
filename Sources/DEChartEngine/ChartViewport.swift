@@ -16,6 +16,8 @@ public struct ChartViewport: Sendable, Equatable {
     public var manualPriceRange: ClosedRange<Double>?
     /// Shift of the right edge while following, in samples. Playback glides with it; see ChartPlayback.gliding(_:).
     var followOffset = 0.0
+    /// Playback shows the latest candles because the stored view had none left. ChartView then stores that.
+    var lostItsCandles = false
 
     public init(visibleCount: Double = 120, rightEdge: Double? = nil, manualPriceRange: ClosedRange<Double>? = nil) {
         self.visibleCount = min(max(visibleCount, Self.minVisible), Self.maxVisible)
@@ -71,6 +73,14 @@ public struct ChartViewport: Sendable, Equatable {
     public func visibleRange(candleCount: Int) -> (lo: Double, hi: Double) {
         let right = rightEdge ?? (Double(candleCount) + Self.rightPadding + followOffset)
         return (right - visibleCount, right)
+    }
+
+    /// Whether a view the user has panned to would be blank: the middle of the newest candle is left of it, or the
+    /// first candle right of it.
+    func isEmpty(candleCount: Int) -> Bool {
+        guard rightEdge != nil, candleCount > 0 else { return false }
+        let (lo, hi) = visibleRange(candleCount: candleCount)
+        return !(lo <= Double(candleCount) - 0.5 && hi >= 0.5) // also when the edge is not a number
     }
 
     /// Pans by `delta` samples. Positive moves back in time (content follows a drag to the right).

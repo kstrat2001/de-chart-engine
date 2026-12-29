@@ -23,9 +23,47 @@ struct DepthUniforms {
     var snap: Float
     var pad0: Float = 0
     var count: UInt32
-    var chords: UInt32
+    var side: UInt32
     var pad2: UInt32 = 0
     var pad3: UInt32 = 0
+    var kernels = SIMD4<Float>(repeating: 0)
+}
+
+/// How the glow's falloff is made of blurs (see Chart.metal).
+enum DepthGlow {
+    /// Kernel radii as parts of the glow's extent. Must match depthGlowRadii in Shaders/Chart.metal.
+    static let radii = SIMD4<Float>(1, 0.6, 0.3, 0.1)
+
+    /// Brightness beside a long straight line, `distance` as a part of the extent.
+    static func light(_ kernels: SIMD4<Float>, at distance: Float) -> Float {
+        let r = distance / radii
+        let s = simd_max(1 - r * r, .zero)
+        return (kernels * s * s * s.squareRoot()).sum()
+    }
+
+    /// The shares that come closest to line_fragment's falloff beside a straight line. None is negative, so the light only
+    /// falls with distance.
+    static func kernels(_ line: LineUniforms) -> SIMD4<Float> {
+        guard line.glowIntensity > 0, line.extent > line.halfWidth, line.glowRadius > 0 else { return .zero }
+        var products = [SIMD4<Float>](repeating: .zero, count: 4), goals = SIMD4<Float>.zero
+        for i in 0..<48 {
+            let distance = line.halfWidth + (line.extent - line.halfWidth) * Float(i) / 48
+            let goal = exp(-pow((distance - line.halfWidth) / line.glowRadius, line.glowFalloff))
+            let r = distance / line.extent / radii
+            let s = simd_max(1 - r * r, .zero)
+            let row = s * s * s.squareRoot()
+            for k in 0..<4 { products[k] += row[k] * row }
+            goals += goal * row
+        }
+        // Least squares, one share at a time; settles long before 60 rounds.
+        var shares = SIMD4<Float>.zero
+        for _ in 0..<60 {
+            for k in 0..<4 where products[k][k] > 0 {
+                shares[k] = max(0, shares[k] + (goals[k] - (products[k] * shares).sum()) / products[k][k])
+            }
+        }
+        return shares
+    }
 }
 
 /// The state behind a depth chart, and the numbers of one frame. No Metal, so tests can drive its clock.
@@ -34,15 +72,14 @@ struct DepthScene {
         var levels: [SIMD4<Float>] = []
         /// Leading levels inside the view.
         var visible = 0
-        /// A coarser set for the glow of a dense book; empty when `levels` serve for both.
-        var glowLevels: [SIMD4<Float>] = []
+        /// The curve the glow follows, and how many points are inside the view; empty without a glow.
+        var glow: [SIMD4<Float>] = []
         var glowVisible = 0
         /// Where the last tread ends, relative to the base price.
         var edge: Float = 0
     }
 
-    /// Up to this many levels a side is drawn exactly. Above it, levels closer than two pixels share a step, and the glow
-    /// follows chords a quarter of its radius long: every segment paints a quad as large as the glow, so thousands would be slow.
+    /// Up to this many levels a side is drawn exactly. Above it, levels closer than two pixels share a step.
     var exactLevels = 128
     static let bottomInset: Float = 22
     static let topInset: Float = 58
@@ -60,7 +97,8 @@ struct DepthScene {
     /// GPU prices are relative to this, so they stay exact in float.
     private(set) var base = 0.0
     private var bucket = 0.0
-    private var glowBucket = 0.0
+    /// Widest and highest steps that the glow joins.
+    private var glowStep = SIMD2<Double>.zero
     /// Changes when the GPU levels do.
     private(set) var levelsID = 0
     private(set) var progress = 1.0
@@ -122,18 +160,19 @@ struct DepthScene {
         let pricePerPixel = camera.distance * 2 / Double(max(size.x, 1))
         let dense = max(blends.bid.prices.count, blends.ask.prices.count) > exactLevels
         let newBucket = dense ? DepthBlend.bucket(pricePerPixel: pricePerPixel, pixels: 2) : 0
-        let newGlowBucket = dense && glowRadius > 0
-            ? DepthBlend.bucket(pricePerPixel: pricePerPixel, pixels: max(2, Double(glowRadius) / 4)) : 0
-        if levelsChanged || newBucket != bucket || newGlowBucket != glowBucket {
+        // Every segment of the glow paints a quad as large as the glow, so it joins small steps, whatever their number.
+        let newGlowStep = glowRadius > 0 ? SIMD2(DepthBlend.bucket(pricePerPixel: pricePerPixel, pixels: max(Double(glowRadius) / 2, 2)),
+                                                 DepthBlend.bucket(pricePerPixel: sizePerPixel, pixels: max(Double(glowRadius) / 4, 1))) : .zero
+        if levelsChanged || newBucket != bucket || newGlowStep != glowStep {
             bucket = newBucket
-            glowBucket = newGlowBucket
+            glowStep = newGlowStep
             blends.bid.gpuLevels(base: base, bucket: bucket, into: &bids.levels)
             blends.ask.gpuLevels(base: base, bucket: bucket, into: &asks.levels)
-            if glowBucket > 0 {
-                blends.bid.gpuLevels(base: base, bucket: glowBucket, into: &bids.glowLevels)
-                blends.ask.gpuLevels(base: base, bucket: glowBucket, into: &asks.glowLevels)
+            if glowRadius > 0 {
+                blends.bid.glowPoints(base: base, bucket: glowStep.x, step: glowStep.y, into: &bids.glow)
+                blends.ask.glowPoints(base: base, bucket: glowStep.x, step: glowStep.y, into: &asks.glow)
             } else {
-                bids.glowLevels = []; asks.glowLevels = []
+                bids.glow = []; asks.glow = []
             }
             levelsID += 1
         }
@@ -142,8 +181,8 @@ struct DepthScene {
         asks.edge = Float(camera.center + reach - base)
         bids.visible = Self.partition(bids.levels) { $0.x >= bids.edge }
         asks.visible = Self.partition(asks.levels) { $0.x <= asks.edge }
-        bids.glowVisible = Self.partition(bids.glowLevels) { $0.x >= bids.edge }
-        asks.glowVisible = Self.partition(asks.glowLevels) { $0.x <= asks.edge }
+        bids.glowVisible = Self.partition(bids.glow) { $0.x >= bids.edge }
+        asks.glowVisible = Self.partition(asks.glow) { $0.x <= asks.edge }
     }
 
     private mutating func moveCamera(_ inputs: DepthInputs, dt: Double, animate: Bool) {
@@ -204,11 +243,13 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
     private static let pipelineSpecs = [
         PipelineSpec("grid", "grid_vertex", "grid_fragment", .over, .off),
         PipelineSpec("depth fill", "depth_fill_vertex", "fill_fragment", .over, .off),
-        PipelineSpec("depth line", "depth_line_vertex", "line_fragment", .off, .max),
+        PipelineSpec("depth line", "depth_line_vertex", "depth_line_fragment", .off, .max),
         PipelineSpec("composite", "composite_vertex", "composite_fragment", .over, .off),
+        PipelineSpec("depth glow", "depth_glow_vertex", "depth_glow_fragment", .off, .add),
+        PipelineSpec("depth light", "composite_vertex", "depth_light_fragment", .off, .replace),
     ]
     private struct Pipelines {
-        var grid, fill, line, composite: any MTLRenderPipelineState
+        var grid, fill, line, composite, glow, light: any MTLRenderPipelineState
     }
 
     private struct Slot {
@@ -246,6 +287,7 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
 
     #if targetEnvironment(simulator)
     private var queue: (any MTLCommandQueue)?
+    private var fieldTexture: (any MTLTexture)?
     #else
     private var queue: (any MTL4CommandQueue)?
     private var commandBuffer: (any MTL4CommandBuffer)?
@@ -282,11 +324,17 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
             let (states, _, _) = try ChartRenderCore.makePipelines(Self.pipelineSpecs, device: device, library: loaded.library,
                                                                    fingerprint: loaded.fingerprint + "|depth",
                                                                    cacheDirectory: pipelineCacheDirectory)
-            pipelines = Pipelines(grid: states[0], fill: states[1], line: states[2], composite: states[3])
+            pipelines = Pipelines(grid: states[0], fill: states[1], line: states[2], composite: states[3], glow: states[4], light: states[5])
         } catch {
             setupError = String(describing: error)
             print("DEChartEngine: depth renderer setup failed: \(error)")
         }
+    }
+
+    deinit {
+        #if !targetEnvironment(simulator)
+        frameEvent?.keepAlive([queue, residencySet, pipelines, layerTexture, commandBuffer, allocators], until: frameNumber)
+        #endif
     }
 
     var isReady: Bool { pipelines != nil }
@@ -383,6 +431,8 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
         var levels: any MTLBuffer
         var fills: [SideDraw] = []
         var lines: [SideDraw] = []
+        /// Bids, then asks; empty without a glow.
+        var glows: [SideDraw] = []
         var gridCount = 0
     }
 
@@ -420,34 +470,30 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
 
         var frame = Frame(buffer: buffer, levels: levels)
         let stride = MemoryLayout<SIMD4<Float>>.stride
-        var levelsOffset = 0, offset = Self.sideOffset
-        func add(_ side: DepthScene.Side, _ line: LineUniforms, chords: Bool) -> SideDraw {
+        var offset = Self.sideOffset
+        let kernels = DepthGlow.kernels(bidLine)
+        func add(_ side: DepthScene.Side, _ index: UInt32, _ line: LineUniforms, glow: Bool) -> SideDraw {
             var line = line
-            var depth = DepthUniforms(blend: Float(scene.progress), edge: side.edge, snap: chords ? 0 : Float(scene.snap),
-                                      count: UInt32(chords ? side.glowLevels.count : side.levels.count), chords: chords ? 1 : 0)
+            var depth = DepthUniforms(blend: Float(scene.progress), edge: side.edge, snap: Float(scene.snap),
+                                      count: UInt32(glow ? side.glow.count : side.levels.count), side: index, kernels: glow ? kernels : .zero)
             (contents + offset).copyMemory(from: &line, byteCount: MemoryLayout<LineUniforms>.size)
             (contents + offset + 256).copyMemory(from: &depth, byteCount: MemoryLayout<DepthUniforms>.size)
-            defer {
-                offset += 512
-                levelsOffset += Int(depth.count) * stride
-            }
-            return SideDraw(levels: levelsOffset, depth: offset + 256, line: offset, instances: chords ? side.glowVisible : side.visible)
+            defer { offset += 512 }
+            let first = [scene.bids.levels.count, scene.asks.levels.count, scene.bids.glow.count]
+            let start = glow ? first[0] + first[1] + (index == 0 ? 0 : first[2]) : index == 0 ? 0 : first[0]
+            return SideDraw(levels: start * stride, depth: offset + 256, line: offset, instances: glow ? side.glowVisible : side.visible)
         }
-        // With a separate glow, the line keeps its own light but only paints its own pixels.
-        func core(_ line: LineUniforms, _ side: DepthScene.Side) -> LineUniforms {
+        // The line paints only the pixels it covers; with its own light, as the glow around it is drawn apart.
+        func core(_ line: LineUniforms) -> LineUniforms {
             var line = line
-            if !side.glowLevels.isEmpty { line.extent = line.halfWidth + line.aa }
+            line.extent = line.halfWidth + line.aa * 0.5
             return line
         }
-        func glow(_ line: LineUniforms) -> LineUniforms {
-            var line = line
-            line.lineColor.w = 0
-            return line
-        }
-        // In the order uploadLevels writes them.
-        frame.lines = [add(scene.bids, core(bidLine, scene.bids), chords: false), add(scene.asks, core(askLine, scene.asks), chords: false)]
+        frame.lines = [add(scene.bids, 0, core(bidLine), glow: false), add(scene.asks, 1, core(askLine), glow: false)]
         if bidLine.fillTopAlpha > 0.001 { frame.fills = frame.lines }
-        frame.lines += [add(scene.bids, glow(bidLine), chords: true), add(scene.asks, glow(askLine), chords: true)]
+        if bidLine.glowIntensity > 0 {
+            frame.glows = [add(scene.bids, 0, bidLine, glow: true), add(scene.asks, 1, askLine, glow: true)]
+        }
 
         let key = GridKey(camera: camera, sizeMax: picture.sizeMax, size: size, scale: scale, effects: state.effects, priceDigits: scene.book?.mid == nil ? nil : scene.book?.priceDigits)
         if slots[index].gridKey != key {
@@ -466,7 +512,7 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
 
     /// Bids, asks and their glow levels in one buffer; rewritten only when the slot holds an older set.
     private func uploadLevels(slot index: Int) -> (any MTLBuffer)? {
-        let sets = [scene.bids.levels, scene.asks.levels, scene.bids.glowLevels, scene.asks.glowLevels]
+        let sets = [scene.bids.levels, scene.asks.levels, scene.bids.glow, scene.asks.glow]
         let bytes = sets.reduce(0) { $0 + $1.count } * MemoryLayout<SIMD4<Float>>.stride
         let old = slots[index].levels
         guard let buffer = buffer(&slots[index].levels, length: max(bytes, 1), label: "depth levels \(index)") else { return nil }
@@ -522,8 +568,9 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
 
     // MARK: Encode
 
-    private func layer(width: Int, height: Int) -> (any MTLTexture)? {
-        if let layerTexture, layerTexture.width == width, layerTexture.height == height { return layerTexture }
+    /// A texture for the line layer, made anew when the size changes.
+    private func texture(_ texture: inout (any MTLTexture)?, width: Int, height: Int) -> (any MTLTexture)? {
+        if let texture, texture.width == width, texture.height == height { return texture }
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: ChartRenderCore.layerFormat, width: width, height: height, mipmapped: false)
         #if targetEnvironment(simulator)
         descriptor.usage = [.renderTarget, .shaderRead]
@@ -532,14 +579,14 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
         descriptor.usage = .renderTarget
         descriptor.storageMode = .memoryless
         #endif
-        layerTexture = device?.makeTexture(descriptor: descriptor)
-        return layerTexture
+        texture = device?.makeTexture(descriptor: descriptor)
+        return texture
     }
 
     /// Must be called with renderLock held.
     private func render(to texture: any MTLTexture, state: DepthInputs, scale: Float, time: Double, animated: Bool,
                         drawable: (any CAMetalDrawable)?) -> Bool {
-        guard let queue, let pipelines, let frameEvent, let layer = layer(width: texture.width, height: texture.height) else { return false }
+        guard let queue, let pipelines, let frameEvent, let layer = self.texture(&layerTexture, width: texture.width, height: texture.height) else { return false }
         // A slot's buffers are free once the frame that last used them has finished.
         if frameNumber >= UInt64(Self.framesInFlight) {
             let needed = frameNumber - UInt64(Self.framesInFlight) + 1
@@ -562,6 +609,7 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
                 encoder.setVertexBuffer(frame.levels, offset: side.levels, index: 1)
                 encoder.setVertexBuffer(frame.buffer, offset: side.depth, index: 2)
                 encoder.setVertexBuffer(frame.buffer, offset: side.line, index: 3)
+                encoder.setFragmentBuffer(frame.buffer, offset: side.depth, index: 2)
                 encoder.setFragmentBuffer(frame.buffer, offset: side.line, index: 3)
                 encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: vertices, instanceCount: side.instances)
             }
@@ -577,7 +625,23 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
             if let frame { encoder?.setVertexBuffer(frame.buffer, offset: 0, index: 0) }
             return encoder
         }
+        // Without programmable blending the fields need a texture of their own.
+        var field: (any MTLTexture)?
+        if let frame, !frame.glows.isEmpty, let target = self.texture(&fieldTexture, width: texture.width, height: texture.height),
+           let encoder = pass(target, MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+            encoder.setRenderPipelineState(pipelines.glow)
+            draw(frame.glows, of: frame, vertices: 6, with: encoder)
+            encoder.endEncoding()
+            field = target
+        }
         if let frame, !frame.lines.isEmpty, let encoder = pass(layer, MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)) {
+            if let field {
+                encoder.setRenderPipelineState(pipelines.light)
+                encoder.setFragmentTexture(field, index: 0)
+                encoder.setFragmentBuffer(frame.buffer, offset: frame.glows[0].line, index: 2)
+                encoder.setFragmentBuffer(frame.buffer, offset: frame.glows[1].line, index: 3)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            }
             encoder.setRenderPipelineState(pipelines.line)
             draw(frame.lines, of: frame, vertices: 12, with: encoder)
             encoder.endEncoding()
@@ -644,6 +708,14 @@ final class DepthRenderCore: DisplayLinkFrameSource, @unchecked Sendable {
                     draw(frame.fills, vertices: 6)
                 }
                 if !frame.lines.isEmpty {
+                    if !frame.glows.isEmpty {
+                        encoder.setRenderPipelineState(pipelines.glow)
+                        draw(frame.glows, vertices: 6)
+                        argumentTable.setAddress(address + UInt64(frame.glows[0].line), index: 2)
+                        argumentTable.setAddress(address + UInt64(frame.glows[1].line), index: 3)
+                        encoder.setRenderPipelineState(pipelines.light)
+                        encoder.drawPrimitives(primitiveType: .triangle, vertexStart: 0, vertexCount: 3)
+                    }
                     encoder.setRenderPipelineState(pipelines.line)
                     draw(frame.lines, vertices: 12)
                     encoder.setRenderPipelineState(pipelines.composite)

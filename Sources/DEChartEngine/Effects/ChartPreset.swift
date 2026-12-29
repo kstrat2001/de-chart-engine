@@ -46,9 +46,15 @@ public struct ChartPreset: Sendable, Equatable, Codable, Identifiable {
         case unsupportedVersion(Int)
     }
 
-    /// Loads a preset. Pass the manifests of the app's custom effects, so their values are kept even if the file doesn't
-    /// define them, and are clamped to the app's ranges.
-    public init(jsonData: Data, manifests: [EffectManifest] = []) throws {
+    /// Loads a preset.
+    // Its own overload, not a default argument: apps pass `ChartPreset.init(jsonData:)` as a function.
+    public init(jsonData: Data) throws {
+        try self.init(jsonData: jsonData, manifests: [])
+    }
+
+    /// Loads a preset for an app with custom effects. With their manifests, their values are kept even if the file
+    /// doesn't define them, and are clamped to the app's ranges.
+    public init(jsonData: Data, manifests: [EffectManifest]) throws {
         let decoder = JSONDecoder()
         decoder.userInfo[Self.manifestsKey] = manifests
         let preset = try decoder.decode(ChartPreset.self, from: jsonData)

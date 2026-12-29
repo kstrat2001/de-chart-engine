@@ -278,6 +278,7 @@ public struct ChartView: View {
                 )
                 #endif
         }
+        .onChange(of: viewport.lostItsCandles, initial: true) { _, lost in if lost { viewport = viewport } }
     }
 
     private var content: ChartContent {
@@ -505,6 +506,7 @@ struct LastPriceLabel: View {
                 let c = s.isUp ? up : down
                 Text(state.text)
                     .font(.caption.monospacedDigit().weight(.semibold))
+                    .fixedSize() // one line, also with large text
                     .foregroundStyle(.white)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)

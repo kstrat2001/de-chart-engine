@@ -91,6 +91,12 @@ import Testing
         }
     }
 
+    /// Apps pass the initializer as a function, which a defaulted extra parameter would break.
+    @Test func presetsLoadThroughAFunctionReference() throws {
+        let files = try ChartPreset.builtIn.map { try $0.jsonData() }
+        #expect(try files.map(ChartPreset.init(jsonData:)) == ChartPreset.builtIn)
+    }
+
     @Test func interpolationBlendsAndFadesGlow() {
         let a = ChartPreset.minimal.effects   // glow off
         let b = ChartPreset.neon.effects

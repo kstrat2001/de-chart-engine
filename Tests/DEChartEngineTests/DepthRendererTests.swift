@@ -355,7 +355,7 @@ import os
         options.preprocessorMacros = ["DECHART_ALLOW_MSL3": NSNumber(value: 1), "DECHART_SIMULATOR": NSNumber(value: 1)]
         let library = try device.makeLibrary(source: String(contentsOf: url, encoding: .utf8), options: options)
         #expect(ShaderLibrary.requiredFunctions.isSubset(of: Set(library.functionNames)))
-        #expect(ShaderLibrary.requiredFunctions.isSuperset(of: ["depth_fill_vertex", "depth_line_vertex"]))
+        #expect(ShaderLibrary.requiredFunctions.isSuperset(of: ["depth_fill_vertex", "depth_line_vertex", "depth_line_fragment", "depth_glow_vertex", "depth_glow_fragment", "depth_light_fragment"]))
     }
 
     /// The second launch takes the pipelines from the archive, which is separate from the candle chart's.

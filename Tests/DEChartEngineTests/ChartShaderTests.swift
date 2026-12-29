@@ -420,6 +420,111 @@ import Testing
         #expect(ChartShaderCompiler.cacheCount == ChartShaderCompiler.cacheLimit)
     }
 
+    // MARK: Sources that work against the engine
+
+    #if os(macOS)
+    /// Metal aborts the process when a pipeline gets a function it can't use, so a child process compiles these.
+    @Test func hostileSourcesNeverAbort() async {
+        await #expect(processExitsWith: .success) {
+            let device = try #require(MTLCreateSystemDefaultDevice())
+            let effect = "float4 effect(float4 c, ChartInput in, Params p) { return 1.0 - c; }"
+            let blurred = "float4 effect(float4 c, ChartInput in, Params p, ChartFrame f) { return f.blurred(in.uv, 8.0); }"
+            let constant = "constant float k [[function_constant(0)]];\n"
+            let sources: [(source: String, reads: ChartShader.Input, says: String?)] = [
+                (constant + "float4 effect(float4 c, ChartInput in, Params p) { return c * k; }", .pixel, "function constants"),
+                (constant + "float4 prefilter(float4 c, ChartInput in, Params p) { return c * k; }\n" + blurred, .frame, "function constants"),
+                (constant + effect, .pixel, nil), // declared but not used
+                (effect + "\n\0", .pixel, "line 2"),
+                ("\0" + effect, .pixel, "line 1"),
+                ("#define dechart_vertex x\n" + effect, .pixel, nil),
+                ("#define vertex static\n" + effect, .pixel, nil),
+                ("#def\\\nine dechart_ver\\\ntex x\n" + effect, .pixel, nil),
+                ("#define J(a, b) a##b\n#define dechart_vertex J(foo, bar)\n" + effect, .pixel, nil),
+                ("#define dechart_halve x\n" + blurred, .frame, nil),
+                ("#define kernel static\n" + blurred, .frame, nil),
+            ]
+            for (source, reads, message) in sources {
+                let shader = ChartShader(manifest: EffectManifest(id: "x", name: "X", summary: "", parameters: []), source: source, reads: reads)
+                for backend in [ChartShaderBackend.tile, .texture] {
+                    switch ChartShaderCompiler.compile(shader, device: device, backend: backend) {
+                    case .success: #expect(message == nil, "\(source)")
+                    case .failure(let error):
+                        #expect(error.reason == .compileFailed)
+                        #expect(message.map { error.description.contains($0) } == true, "\(source): \(error)")
+                    }
+                }
+            }
+        }
+    }
+    #endif
+
+    /// A macro of the source ends where the source does: it can't replace the engine's part, which would draw something else.
+    @Test func macrosStayInTheUsersSource() async throws {
+        let gain = [EffectParameter.float("gain", "Gain", default: 0.5, range: 0...1, help: "")]
+        for reads in [ChartShader.Input.pixel, .frame] {
+            let frame = reads == .frame
+            let effect = """
+                float4 prefilter(float4 color, ChartInput in, Params p) { return color * p.gain; }
+                float4 effect(float4 color, ChartInput in, Params p\(frame ? ", ChartFrame frame" : "")) {
+                    return float4(1.0 - \(frame ? "frame.blurred(in.uv, 6.0)" : "color").rgb * p.gain, 1.0);
+                }
+                """
+            let plain = try pixels(try await makeRenderer([ChartShader(manifest: Self.manifest("m", gain), source: effect, reads: reads)]))
+            for macro in ["dechart_effect x", "dechart_prefilter x", "dechart_input(a, b) ChartInput()", "fragment static", "constant static constant",
+                          "return return 0.0 *", "scale 2.0", "v 3", "u 2", "static", "gain x", "time x", "sum 0"] {
+                let shader = ChartShader(manifest: Self.manifest("m", gain), source: effect + "\n#define \(macro)", reads: reads)
+                #expect(try pixels(try await makeRenderer([shader])) == plain, "\(macro) \(reads)")
+            }
+        }
+    }
+
+    /// The last line of defense, whatever the source did to its library.
+    @Test func entryPointsAreCheckedBeforeMetalSeesThem() throws {
+        let library = try #require(MTLCreateSystemDefaultDevice()).makeLibrary(source: """
+            constant float k [[function_constant(0)]];
+            fragment float4 plain() { return 0.0; }
+            fragment float4 special() { return k; }
+            """, options: nil)
+        #expect(try ChartShaderCompiler.entryPoint("plain", .fragment, in: library).name == "plain")
+        for (name, type) in [("gone", MTLFunctionType.fragment), ("plain", .vertex), ("special", .fragment)] {
+            #expect(throws: ChartShaderCompiler.EntryPointError.self) { try ChartShaderCompiler.entryPoint(name, type, in: library) }
+        }
+    }
+
+    /// `discard_fragment()` leaves the color that was there, in every pass; in a prefilter it adds no light.
+    @Test func discardedPixelsKeepTheirColor() async throws {
+        let plain = try pixels(try await makeRenderer())
+        for reads in [ChartShader.Input.pixel, .frame] {
+            let half = ChartShader(manifest: Self.manifest("half"), source: """
+                float4 effect(float4 color, ChartInput in, Params p\(reads == .frame ? ", ChartFrame frame" : "")) {
+                    if (in.uv.x < 0.5) discard_fragment();
+                    return float4(1.0, 0.0, 0.0, 1.0);
+                }
+                """, reads: reads)
+            for chain in [[half], [Self.shift, half], [half, Self.shift]] {
+                let before = chain[0] == Self.shift ? Self.shifted(plain, by: 10) : plain
+                var expected = before
+                for y in 0..<Self.height { for x in (Self.width / 2)..<Self.width {
+                    expected.replaceSubrange((y * Self.width + x) * 4..<(y * Self.width + x) * 4 + 4, with: [255, 0, 0, 255])
+                } }
+                if chain.last == Self.shift { expected = Self.shifted(expected, by: 10) }
+                #expect(try pixels(try await makeRenderer(chain)) == expected, "\(reads) \(chain.map(\.id))")
+            }
+        }
+        func bloom(_ dark: String) -> ChartShader {
+            ChartShader(manifest: Self.manifest("bloom"), source: """
+                float4 prefilter(float4 color, ChartInput in, Params p) { if (in.uv.x < 0.5) \(dark); return in.uv.x < 0.5 ? float4(0.0) : color; }
+                float4 effect(float4 color, ChartInput in, Params p, ChartFrame frame) { return frame.blurred(in.uv, 12.0); }
+                """, reads: .frame)
+        }
+        let dark = try pixels(try await makeRenderer([bloom("color = 0.0")]))
+        let renderer = try await makeRenderer([bloom("return 1.0")]) // leaves light behind in the soft copy
+        _ = try pixels(renderer)
+        renderer.shaders = [bloom("discard_fragment()")]
+        await renderer.prepareShaders()
+        #expect(try pixels(renderer) == dark)
+    }
+
     // MARK: Messages
 
     private func error(_ source: String, reads: ChartShader.Input = .pixel, parameters: [EffectParameter] = []) async throws -> ChartShaderError {
@@ -498,7 +603,18 @@ import Testing
                 return float4(color.rgb + p.k * frame.blurred(in.uv, 24.0).rgb, 1.0);
             }
             """, reads: .frame)
-        let shaders = [Self.invert, Self.shift, blur, { var s = Self.invert; s.manifest.id = "again"; return s }()]
+        let half = ChartShader(manifest: Self.manifest("half"), source: """
+            float4 effect(float4 color, ChartInput in, Params p) { if (in.uv.x < 0.5) discard_fragment(); return color.bgra; }
+            """)
+        // After another blur, whose light is still in the soft copy.
+        let dim = ChartShader(manifest: Self.manifest("dim"), source: """
+            float4 prefilter(float4 color, ChartInput in, Params p) { if (in.uv.x < 0.5) discard_fragment(); return color * 0.5; }
+            float4 effect(float4 color, ChartInput in, Params p, ChartFrame frame) {
+                float4 light = frame.blurred(in.uv, 12.0);
+                return float4(color.rgb * 0.5 + light.rgb * 0.3 + light.a * 0.2, 1.0);
+            }
+            """, reads: .frame)
+        let shaders = [Self.invert, Self.shift, blur, dim, half, { var s = Self.invert; s.manifest.id = "again"; return s }()]
         let tile = try pixels(try await makeRenderer(shaders))
 
         let device = try #require(MTLCreateSystemDefaultDevice())
@@ -514,7 +630,7 @@ import Testing
 
         let input = ChartShaderInput(size: SIMD2(Float(Self.width), Float(Self.height)), scale: 2, time: 0, background: [0, 0, 0, 1], price: nil)
         let plan = try #require(passes.plan(shaders: compiled, version: 1, effects: .standard, input: input, output: output, slot: 0, frame: 1, completed: 0))
-        #expect(plan.passes.count == 5 && plan.passes[0].isEmpty)
+        #expect(plan.passes.count == 7 && plan.passes[0].isEmpty)
         let commandBuffer = try #require(device.makeCommandQueue()?.makeCommandBuffer())
         let blit = try #require(commandBuffer.makeBlitCommandEncoder())
         blit.copy(from: chart, to: plan.chartTarget)

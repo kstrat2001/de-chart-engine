@@ -364,7 +364,7 @@ final class ChartRenderCore: @unchecked Sendable {
         var grid: any MTLRenderPipelineState
     }
 
-    enum Blend { case off, over, max }
+    enum Blend { case off, over, max, add, replace }
 
     private let inputs = OSAllocatedUnfairLock(initialState: RenderInputs())
     private let renderLock = NSLock()
@@ -445,6 +445,13 @@ final class ChartRenderCore: @unchecked Sendable {
             pipelineCacheDirectory: pipelineCacheDirectory,
             metallibURL: metallibURL
         )
+    }
+
+    deinit {
+        #if !targetEnvironment(simulator)
+        // The residency set holds the buffers and textures.
+        frameEvent?.keepAlive([queue, residencySet, pipelines, shaderPasses, layerTexture, commandBuffer, allocators], until: frameNumber)
+        #endif
     }
 
     var isReady: Bool { pipelines != nil }
@@ -618,6 +625,14 @@ final class ChartRenderCore: @unchecked Sendable {
                     a.isBlendingEnabled = true
                     a.rgbBlendOperation = .max
                     a.alphaBlendOperation = .max
+                case .add:
+                    a.isBlendingEnabled = true
+                    a.sourceRGBBlendFactor = .one
+                    a.sourceAlphaBlendFactor = .one
+                    a.destinationRGBBlendFactor = .one
+                    a.destinationAlphaBlendFactor = .one
+                case .replace:
+                    break
                 }
             }
             if shouldSerialize, let binaryArchive {
@@ -707,6 +722,14 @@ final class ChartRenderCore: @unchecked Sendable {
                     a.blendingState = .enabled
                     a.rgbBlendOperation = .max
                     a.alphaBlendOperation = .max
+                case .add:
+                    a.blendingState = .enabled
+                    a.sourceRGBBlendFactor = .one
+                    a.sourceAlphaBlendFactor = .one
+                    a.destinationRGBBlendFactor = .one
+                    a.destinationAlphaBlendFactor = .one
+                case .replace:
+                    break
                 }
             }
             return try compiler.makeRenderPipelineState(descriptor: d, compilerTaskOptions: taskOptions)

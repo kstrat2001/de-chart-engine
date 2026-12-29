@@ -297,7 +297,7 @@ fragment LayerOut line_fragment(LineOut in [[stage_in]], constant LineUniforms &
 // MARK: Depth chart (one instance per price level, best price first; each side is a draw of its own)
 //
 // ChartUniforms is the camera here too: x is price, y is cumulative size. Each level draws the riser at its price
-// and the tread to the next one. The line and fill reuse line_fragment and fill_fragment with per-side LineUniforms.
+// and the tread to the next one. LineUniforms are per side.
 
 struct DepthUniforms {
     float blend;    // 0: the curve that was on screen, 1: the newest book
@@ -305,10 +305,14 @@ struct DepthUniforms {
     float snap;     // 1 aligns the line to whole pixels, for a chart at rest
     float _pad0;
     uint count;     // levels in the buffer
-    uint chords;    // 1: straight lines from step to step instead of risers and treads, for the glow of a dense book
+    uint side;      // 0 bids, 1 asks
     uint _pad2;
     uint _pad3;
+    float4 kernels; // shares of the glow's four widths
 };
+
+// Radii of the glow's kernels as parts of its extent. Must match DepthGlow.radii.
+constant float4 depthGlowRadii = float4(1.0, 0.6, 0.3, 0.1);
 
 static inline float depthCumulative(float4 level, constant DepthUniforms &du) {
     return mix(level.y, level.z, du.blend); // price, cumulative size before, cumulative size after
@@ -351,9 +355,8 @@ vertex LineOut depth_line_vertex(uint vid [[vertex_id]],
     bool riser = vid < 6;
     float before = iid > 0 ? depthCumulative(levels[iid - 1], du) : 0.0;
     float next = depthNextPrice(iid, levels, du);
-    bool chord = du.chords != 0 && iid + 1 < du.count;
     float2 a = depthToPx(price, riser ? before : after, u);
-    float2 b = depthToPx(riser && !chord ? price : next, after, u);
+    float2 b = depthToPx(riser ? price : next, after, u);
 
     // Between the best prices of two books, levels grow from nothing or shrink to it. They get a line only while they
     // stand clear of the bottom edge, or a flat one would flash up along it. Levels in both books always have theirs.
@@ -361,7 +364,7 @@ vertex LineOut depth_line_vertex(uint vid [[vertex_id]],
     bool stands = min(ends.x, ends.y) > 0.0 || mix(ends.x, ends.y, du.blend) > min(1.0, max(ends.x, ends.y) * 0.5);
 
     LineOut out;
-    if (!stands || (chord && !riser)) { // a chord needs one segment, not two
+    if (!stands) {
         out.position = float4(-2.0, -2.0, 0.0, 1.0);
         out.px = out.a = out.b = float2(0.0);
         return out;
@@ -379,11 +382,132 @@ vertex LineOut depth_line_vertex(uint vid [[vertex_id]],
     return out;
 }
 
-// MARK: Composite the line layer over the frame (programmable blending reads the layer in tile memory)
-
 struct CompositeOut {
     float4 position [[position]];
 };
+
+// The glow of the depth chart. The distance to a staircase has a crease at every inner corner, and a glow that follows it
+// shows them as dark seams. So this glow is the curve blurred, by kernels of the form (1 - r^2)^2: their integral along a
+// segment is a polynomial, so segments simply add up, however the curve is cut. A straight line shines with (1 - d^2)^2.5
+// at distance d; DepthGlow weighs four widths of it to match the falloff of line_fragment.
+
+struct DepthGlowOut {
+    float4 position [[position]];
+    float2 px;
+    float2 a [[flat]];
+    float2 b [[flat]];
+    float weight [[flat]];
+    uint side [[flat]];
+};
+
+vertex DepthGlowOut depth_glow_vertex(uint vid [[vertex_id]],
+                                      uint iid [[instance_id]],
+                                      constant ChartUniforms &u [[buffer(0)]],
+                                      const device float4 *points [[buffer(1)]],
+                                      constant DepthUniforms &du [[buffer(2)]],
+                                      constant LineUniforms &lu [[buffer(3)]])
+{
+    // From this point of the curve to the next one, or flat to the edge.
+    float4 from = points[iid];
+    float4 to = iid + 1 < du.count ? points[iid + 1] : float4(du.edge, from.yzw);
+    float2 a = depthToPx(from.x, depthCumulative(from, du), u);
+    float2 b = depthToPx(to.x, depthCumulative(to, du), u);
+
+    DepthGlowOut out;
+    // Levels that grow from nothing or shrink to it light up as they rise.
+    float2 ends = to.yz * u.viewportSize.y / (u.yHi - u.yLo);
+    out.weight = min(ends.x, ends.y) > 0.0 ? 1.0 : saturate(2.0 * mix(ends.x, ends.y, du.blend) / max(max(ends.x, ends.y), 1e-6));
+    out.side = du.side;
+    float2 d = b - a;
+    float len = length(d);
+    if (len < 1e-4 || out.weight <= 0.0) {
+        out.position = float4(-2.0, -2.0, 0.0, 1.0);
+        out.px = out.a = out.b = float2(0.0);
+        return out;
+    }
+    float2 dir = d / len;
+    float2 q = quadCorner(vid);
+    out.px = a + dir * mix(-lu.extent, len + lu.extent, q.x) + float2(-dir.y, dir.x) * mix(-lu.extent, lu.extent, q.y);
+    out.position = toClip(out.px, lu.viewportSize);
+    out.a = a;
+    out.b = b;
+    return out;
+}
+
+static inline float depthGlowPulse(float x, constant LineUniforms &lu) {
+    return max(0.0, 1.0 + lu.pulseAmount * sin(lu.time * lu.pulseSpeed * 6.2831853 - x * 0.006));
+}
+
+// The core of line_fragment, with its own glow but none beside it.
+fragment LayerOut depth_line_fragment(LineOut in [[stage_in]], constant LineUniforms &lu [[buffer(3)]])
+{
+    float d = segmentDistance(in.px, in.a, in.b);
+    float core = 1.0 - smoothstep(lu.halfWidth - lu.aa * 0.5, lu.halfWidth + lu.aa * 0.5, d);
+    float heat = saturate(lu.coreHeat * min(lu.glowIntensity, 1.0));
+    float3 color = mix(lu.lineColor.rgb, float3(1.0), heat) * lu.lineColor.a
+        + lu.glowColor.rgb * (lu.glowColor.a * lu.glowIntensity * depthGlowPulse(in.px.x, lu));
+    LayerOut out;
+    out.layer = float4(color * core, core * lu.lineColor.a);
+    return out;
+}
+
+// Adds the segment's light to the layer, split into its horizontal and vertical shares: the bids' in rg, the asks' in ba.
+fragment LayerOut depth_glow_fragment(DepthGlowOut in [[stage_in]],
+                                      constant DepthUniforms &du [[buffer(2)]],
+                                      constant LineUniforms &lu [[buffer(3)]])
+{
+    float2 dir = normalize(in.b - in.a);
+    float2 pa = in.a - in.px;
+    float4 scale = 1.0 / (depthGlowRadii * lu.extent);
+    float4 h = (pa.x * dir.y - pa.y * dir.x) * scale;
+    float4 s2 = max(1.0 - h * h, 0.0);
+    float4 s = sqrt(s2);
+    float along = dot(pa, dir);
+    float4 t0 = clamp(along * scale, -s, s);
+    float4 t1 = clamp((along + length(in.b - in.a)) * scale, -s, s);
+    float4 q0 = t0 * t0, q1 = t1 * t1;
+    float4 light = t1 * (s2 * s2 + q1 * (q1 * 0.2 - s2 * (2.0 / 3.0))) - t0 * (s2 * s2 + q0 * (q0 * 0.2 - s2 * (2.0 / 3.0)));
+    float sum = in.weight * (15.0 / 16.0) * dot(max(light, 0.0), du.kernels);
+    LayerOut out;
+    float2 shares = sum * abs(dir);
+    out.layer = in.side == 0 ? float4(shares, 0.0, 0.0) : float4(0.0, 0.0, shares);
+    return out;
+}
+
+// A slope of small steps is up to 1.4 times as long as the slope itself and would outshine a flat line if treads and risers
+// just added up. As the sides of a triangle they give the slope's own length, but leave a single corner dark. This is between.
+static inline float depthGlowSum(float2 light) {
+    float2 l = light * sqrt(light);
+    float sum = l.x + l.y;
+    return sum > 0.0 ? pow(sum, 2.0 / 3.0) : 0.0;
+}
+
+// Gives the light its color, in place, before the lines are drawn over it.
+#if defined(DECHART_SIMULATOR)
+fragment LayerOut depth_light_fragment(CompositeOut in [[stage_in]], texture2d<float> layer [[texture(0)]],
+                                       constant LineUniforms &bid [[buffer(2)]], constant LineUniforms &ask [[buffer(3)]])
+{
+    constexpr sampler nearest(coord::pixel, filter::nearest);
+    float4 field = layer.sample(nearest, in.position.xy);
+#else
+fragment LayerOut depth_light_fragment(CompositeOut in [[stage_in]], float4 field [[color(1)]],
+                                       constant LineUniforms &bid [[buffer(2)]], constant LineUniforms &ask [[buffer(3)]])
+{
+#endif
+    LayerOut out;
+    out.layer = float4(0.0);
+    if (max(max(field.r, field.g), max(field.b, field.a)) <= 0.0) return out;
+    float b = depthGlowSum(field.rg) * bid.glowIntensity * depthGlowPulse(in.position.x, bid);
+    float a = depthGlowSum(field.ba) * ask.glowIntensity * depthGlowPulse(in.position.x, ask);
+    // Where the sides meet, the nearer one's light fades out before the other's begins, instead of mixing to a third color.
+    float ratio = min(a, b) / max(max(a, b), 1e-6);
+    float left = 1.0 - ratio * ratio;
+    float3 light = b >= a ? bid.glowColor.rgb * (bid.glowColor.a * b) : ask.glowColor.rgb * (ask.glowColor.a * a);
+    out.layer = float4(light * left, 0.0);
+    return out;
+}
+
+// MARK: Composite the line layer over the frame (programmable blending reads the layer in tile memory)
 
 vertex CompositeOut composite_vertex(uint vid [[vertex_id]])
 {

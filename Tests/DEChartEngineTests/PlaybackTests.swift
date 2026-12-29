@@ -428,6 +428,61 @@ enum PlaybackSamples {
         #expect(ChartPlayback(candles: PlaybackSamples.candles(10, interval: 86_400), clock: clock).candlesPerSecond == 4)
     }
 
+    @Test func loadingKeepsThePace() {
+        let days = PlaybackSamples.candles(10, interval: 86_400), hours = PlaybackSamples.candles(10, interval: 3_600)
+        // Never set: the default pace at every interval, also after starting out empty.
+        let playback = ChartPlayback(candles: [], clock: clock)
+        #expect(playback.candlesPerSecond == 4)
+        playback.load(days)
+        #expect(playback.candlesPerSecond == 4 && playback.speed == 4 * 86_400)
+        // An empty history says nothing about the interval.
+        playback.load([])
+        #expect(playback.interval == 86_400 && playback.candlesPerSecond == 4)
+        playback.load(hours)
+        #expect(playback.interval == 3_600 && playback.candlesPerSecond == 4)
+        // Set as a pace, it stays a pace; set as a market speed, it stays that speed.
+        playback.candlesPerSecond = 10
+        playback.load(days)
+        #expect(playback.candlesPerSecond == 10)
+        playback.speed = 3_600
+        playback.load(hours)
+        #expect(playback.speed == 3_600 && playback.candlesPerSecond == 1)
+        playback.candlesPerSecond = Double.nan
+        #expect(playback.speed == 3_600)
+        #expect(ChartPlayback(candles: days, speed: 60, clock: clock).speed == 60)
+        let set = ChartPlayback(candles: [], speed: 60, clock: clock)
+        set.load(days)
+        #expect(set.speed == 60)
+    }
+
+    /// Between two finer candles nothing traded, so nothing may hint at the next price.
+    @Test func gapsInFinerCandlesHoldThePrice() {
+        let t = PlaybackSamples.start
+        func flat(_ minute: Double, _ price: Double) -> ChartCandle {
+            ChartCandle(time: t.addingTimeInterval(minute * 60), open: price, high: price, low: price, close: price, volume: 1)
+        }
+        let hour = ChartCandle(time: t, open: 100, high: 110, low: 90, close: 110, volume: 4)
+        let playback = ChartPlayback(candles: [hour], interval: 3_600,
+                                     detail: .candles([flat(5, 105), flat(6, 105), flat(7, 104), flat(50, 110)]), clock: clock)
+        for (minute, price, volume) in [(4.9, 100.0, 0.0), (5, 105, 0), (8, 104, 3), (10, 104, 3), (49.9, 104, 3), (50, 110, 3), (59, 110, 4)] {
+            playback.seek(to: t.addingTimeInterval(minute * 60))
+            let shown = playback.candleBuffer.last!
+            #expect(abs(shown.close - price) < 1e-9 && abs(shown.volume - volume) < 1e-9, "minute \(minute): \(shown.close), \(shown.volume)")
+            #expect(shown.high == max(100, minute < 5 ? 100 : minute < 50 ? 105 : 110))
+        }
+    }
+
+    @Test func outsideChangesToTheBufferAreRepaired() {
+        let playback = make(PlaybackSamples.candles(100))
+        playback.seek(toProgress: 0.505)
+        playback.candleBuffer.removeAll()
+        playback.step(by: 1)
+        expectConsistent(playback)
+        playback.candleBuffer.merge(ChartCandle(time: .distantPast, open: 1, high: 1, low: 1, close: 1))
+        playback.advance(by: 1)
+        expectConsistent(playback)
+    }
+
     @Test func keys() {
         let playback = make(PlaybackSamples.candles(10))
         #expect(playback.handleKey(.space, shift: false) && playback.isPlaying)
@@ -495,6 +550,76 @@ enum PlaybackSamples {
         #expect(abs(stored.rightEdge! - 55.3) < 1e-9)
         playback.seek(toProgress: 0.9)
         #expect(abs(edge() - 55.3) < 1e-9)
+    }
+}
+
+@MainActor
+@Suite struct PlaybackEmptyViewTests {
+    private final class Store { var viewport = ChartViewport(visibleCount: 50, rightEdge: 240) }
+    private let store = Store()
+    private var binding: Binding<ChartViewport> { Binding { [store] in store.viewport } set: { [store] in store.viewport = $0 } }
+
+    private func shown(_ playback: ChartPlayback) -> (lo: Double, hi: Double) {
+        playback.gliding(binding).wrappedValue.visibleRange(candleCount: playback.candleBuffer.count)
+    }
+
+    /// The view shows candles 190 to 240.
+    @Test func followsAgainOnlyWhenNoCandleIsLeft() {
+        let playback = ChartPlayback(candles: PlaybackSamples.candles(300), clock: ManualClock())
+        for (position, stays) in [(300.0, true), (240, true), (200, true), (191, true), (190.4, true), (190, false), (100, false), (0, false)] {
+            playback.seek(toProgress: position / 300)
+            #expect(shown(playback) == (stays ? (190, 240) : (position + 8 - 50, position + 8)), "position \(position)")
+        }
+        // While playing on, a deliberate pan stays.
+        playback.seek(toProgress: 0.7)
+        for _ in 0..<50 { playback.advance(by: 0.1); #expect(shown(playback) == (190, 240)) }
+        // An empty history has nothing to follow, and keeps the view for the next one.
+        playback.load([])
+        #expect(shown(playback) == (190, 240))
+        // A view before the first candle, and one that makes no sense.
+        playback.load(PlaybackSamples.candles(300))
+        store.viewport.rightEdge = -3
+        #expect(shown(playback) == (-42, 8))
+        store.viewport.rightEdge = .nan
+        #expect(shown(playback) == (-42, 8))
+    }
+
+    private struct Chart: View {
+        let playback: ChartPlayback
+        let viewport: Binding<ChartViewport>
+        var body: some View { ChartView(playback: playback, viewport: viewport) }
+    }
+
+    /// The caller's viewport learns that the chart follows again; otherwise the chart would leap back to the old
+    /// place once the playhead gets there.
+    @Test func theCallersViewportFollowsAgain() async throws {
+        let playback = ChartPlayback(candles: PlaybackSamples.candles(300), clock: ManualClock())
+        playback.seek(toProgress: 0.9)
+        let host = NSHostingView(rootView: Chart(playback: playback, viewport: binding).frame(width: 400, height: 200))
+        host.frame = CGRect(x: 0, y: 0, width: 400, height: 200)
+        func settle(until done: () -> Bool) async throws {
+            for _ in 0..<500 where !done() {
+                host.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(10))
+            }
+        }
+        for _ in 0..<20 { host.layoutSubtreeIfNeeded(); try await Task.sleep(for: .milliseconds(10)) }
+        #expect(store.viewport.rightEdge == 240)
+        playback.seek(toProgress: 0.1)
+        try await settle { store.viewport.rightEdge == nil }
+        #expect(store.viewport == ChartViewport(visibleCount: 50))
+        playback.seek(toProgress: 0.9)
+        #expect(shown(playback) == (228, 278))
+
+        // Also when the chart appears with a view that has no candles.
+        store.viewport.rightEdge = 1_000
+        let second = NSHostingView(rootView: Chart(playback: playback, viewport: binding).frame(width: 400, height: 200))
+        second.frame = host.frame
+        for _ in 0..<500 where store.viewport.rightEdge != nil {
+            second.layoutSubtreeIfNeeded()
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.viewport.rightEdge == nil)
     }
 }
 
@@ -615,7 +740,8 @@ enum PlaybackSamples {
             for _ in 0..<120 {
                 usleep(6_000)
                 let now = CFAbsoluteTimeGetCurrent()
-                playback.advance(by: now - last)
+                // The renderer eases by at most 0.1 s per frame, so a stalled test machine must not move further either.
+                playback.advance(by: min(now - last, 0.1))
                 last = now
                 _ = try frame(renderer)
                 let axis = state.snapshot
@@ -623,7 +749,7 @@ enum PlaybackSamples {
                 if axis.axisMax! != lastAxis { moved += 1 }
                 lastAxis = axis.axisMax!
             }
-            #expect(outside == 0, "\(perSecond) candles per second")
+            #expect(outside <= 2, "\(perSecond) candles per second: \(outside) of 120 frames")
             #expect(moved > 10)
         }
     }

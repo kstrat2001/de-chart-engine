@@ -106,6 +106,37 @@ struct DepthBlend: Sendable {
         }
     }
 
+    /// The curve as the points a glow follows, in the same form as `gpuLevels`: one straight line from each to the next.
+    /// Steps higher than `step` and treads longer than `bucket` keep their corners. Lower and closer ones become a slope
+    /// through the curve's values at multiples of `bucket`, which stay the same when a new book splits the steps.
+    func glowPoints(base: Double, bucket: Double, step: Double, into result: inout [SIMD4<Float>]) {
+        result.removeAll(keepingCapacity: true)
+        guard !prices.isEmpty else { return }
+        func add(_ price: Double, _ i: Int) {
+            let point = SIMD4(Float(min(max(price - base, -1e18), 1e18)), i < 0 ? 0 : Float(cumulativeFrom[i]), i < 0 ? 0 : Float(cumulativeTo[i]), 0)
+            if result.last != point { result.append(point) }
+        }
+        add(prices[0], -1)
+        add(prices[0], 0)
+        // The last point added is the curve after level i - 1, at that level's price or beyond it.
+        for i in prices.indices.dropFirst() {
+            let isHigh = max(cumulativeFrom[i] - cumulativeFrom[i - 1], cumulativeTo[i] - cumulativeTo[i - 1]) > step
+            // The best price of either book: a slope would reach into the spread.
+            let starts = (cumulativeFrom[i - 1] == 0 && cumulativeFrom[i] > 0) || (cumulativeTo[i - 1] == 0 && cumulativeTo[i] > 0)
+            // The first grid price from the level before on, seen from the best price.
+            let grid = bucket > 0 ? (isBid ? (prices[i - 1] / bucket).rounded(.down) : (prices[i - 1] / bucket).rounded(.up)) * bucket : prices[i - 1]
+            let crosses = isBid ? grid > prices[i] : grid < prices[i]
+            if isHigh || starts || abs(prices[i] - prices[i - 1]) > bucket {
+                add(prices[i - 1], i - 1)
+                add(prices[i], i - 1)
+                add(prices[i], i)
+            } else if crosses {
+                add(grid, i - 1)
+            }
+        }
+        add(prices[prices.count - 1], prices.count - 1)
+    }
+
     /// The largest power of two that is at most `pixels` pixels wide, so zooming regroups levels only now and then.
     static func bucket(pricePerPixel: Double, pixels: Double) -> Double {
         let width = pricePerPixel * pixels
