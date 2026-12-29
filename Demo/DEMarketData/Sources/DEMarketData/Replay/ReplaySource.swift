@@ -23,6 +23,8 @@ public struct ReplaySource: MarketDataSource {
     /// Intermediate updates per paced candle: the candle forms tick by tick along a random walk that
     /// stays inside its high and low and ends at its close. 0 delivers each candle whole.
     public var ticksPerCandle: Int
+    /// What the candle streams delivered last, for the synthetic books.
+    let tape = ReplayTape()
 
     public init(recordings: [MarketSymbol: Recording], speed: Double = 0, historyCount: Int = 0, ticksPerCandle: Int = 0) {
         self.recordings = recordings
@@ -39,9 +41,9 @@ public struct ReplaySource: MarketDataSource {
     public func candles(_ symbol: MarketSymbol, interval: Interval) -> AsyncThrowingStream<Candle, Error> {
         let candles = recordings[symbol]?.candles ?? []
         guard ticksPerCandle > 0, speed > 0 else {
-            return Self.paced(candles, time: \.openTime, speed: speed, historyCount: historyCount)
+            return tape.following(Self.paced(candles, time: \.openTime, speed: speed, historyCount: historyCount), symbol)
         }
-        return Self.pacedWithTicks(candles, speed: speed, historyCount: historyCount, ticks: ticksPerCandle)
+        return tape.following(Self.pacedWithTicks(candles, speed: speed, historyCount: historyCount, ticks: ticksPerCandle), symbol)
     }
 
     /// History whole, then each later candle as `ticks` partial updates spread over its time slot.
@@ -125,7 +127,8 @@ public struct ReplaySource: MarketDataSource {
     }
 
     public func book(_ symbol: MarketSymbol) -> AsyncThrowingStream<BookUpdate, Error> {
-        Self.paced(recordings[symbol]?.books ?? [], time: \.time, speed: speed, historyCount: 0)
+        guard let books = recordings[symbol]?.books, !books.isEmpty else { return syntheticBooks(symbol) }
+        return Self.paced(books, time: \.time, speed: speed, historyCount: 0)
     }
 
     static func paced<T: Sendable>(_ items: [T], time: KeyPath<T, Date> & Sendable, speed: Double, historyCount: Int) -> AsyncThrowingStream<T, Error> {
