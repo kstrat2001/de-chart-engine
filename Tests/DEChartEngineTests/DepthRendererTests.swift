@@ -187,6 +187,18 @@ import os
         for _ in 0..<4 { #expect(try ChartRendererTests.pixels(try #require(old.snapshot(width: 500, height: 300))) == all) }
     }
 
+    /// The price and size lines follow the camera in every slot, not only in the one that draws first.
+    @Test func gridLinesFollowTheView() throws {
+        let renderer = try plain(Self.simple)
+        renderer.effects.setEnabled(true, "grid")
+        for _ in 0..<4 { _ = renderer.snapshot(width: 400, height: 300) }
+        renderer.visibleRange = 0.013
+        let fresh = try plain(Self.simple, range: 0.013)
+        fresh.effects.setEnabled(true, "grid")
+        let expected = try ChartRendererTests.pixels(try #require(fresh.snapshot(width: 400, height: 300)))
+        for _ in 0..<4 { #expect(try ChartRendererTests.pixels(try #require(renderer.snapshot(width: 400, height: 300))) == expected) }
+    }
+
     /// Grouping thousands of levels moves the line by two pixels at most, and leaves the glow around it as it was.
     @Test func groupedLevelsLookLikeAllOfThem() throws {
         func render(exact: Bool, glow: Bool) throws -> Pixels {

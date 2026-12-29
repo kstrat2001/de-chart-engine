@@ -130,8 +130,8 @@ struct DepthScene {
             blends.bid.gpuLevels(base: base, bucket: bucket, into: &bids.levels)
             blends.ask.gpuLevels(base: base, bucket: bucket, into: &asks.levels)
             if glowBucket > 0 {
-                blends.bid.gpuLevels(base: base, bucket: glowBucket, lastApart: true, into: &bids.glowLevels)
-                blends.ask.gpuLevels(base: base, bucket: glowBucket, lastApart: true, into: &asks.glowLevels)
+                blends.bid.gpuLevels(base: base, bucket: glowBucket, into: &bids.glowLevels)
+                blends.ask.gpuLevels(base: base, bucket: glowBucket, into: &asks.glowLevels)
             } else {
                 bids.glowLevels = []; asks.glowLevels = []
             }

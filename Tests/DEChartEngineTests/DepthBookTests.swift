@@ -260,7 +260,7 @@ import Testing
         Self.advance(&scene, nil, Self.inputs(DepthSample.realistic(tick: 0.1, levels: 5_000)))
         #expect(scene.bids.levels.count <= Int(Self.size.x) && scene.bids.levels.count > 200)
         #expect(scene.bids.glowLevels.count < scene.bids.levels.count && !scene.bids.glowLevels.isEmpty)
-        // The outermost level ends the glow's last chord.
+        // Grouping loses no size.
         #expect(scene.bids.glowLevels.last?.z == scene.bids.levels.last?.z)
         var small = DepthScene()
         Self.advance(&small, nil, Self.inputs(DepthSample.realistic(levels: 100)))

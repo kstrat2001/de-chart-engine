@@ -10,7 +10,6 @@ enum DepthEasing {
     /// exponential, so a level that is gone still loses 95% of its drawn size within `duration`, however often books arrive.
     static func progress(elapsed: Double, duration: Double) -> Double {
         guard duration > 1e-4, elapsed < duration else { return 1 }
-        guard elapsed > 0 else { return 0 }
         return LiveCandleEasing.alpha(dt: elapsed, smoothing: duration) / LiveCandleEasing.alpha(dt: duration, smoothing: duration)
     }
 }
@@ -91,14 +90,13 @@ struct DepthBlend: Sendable {
     /// Levels for the GPU: price relative to `base`, cumulative size before and after the move.
     /// Levels closer together than `bucket` (a price distance of a pixel or two) become one step at the price
     /// nearest the middle, so thousands of levels cost no more than the chart has pixels.
-    /// `lastApart` keeps the outermost level out of its neighbors' step.
-    func gpuLevels(base: Double, bucket: Double, lastApart: Bool = false, into result: inout [SIMD4<Float>]) {
+    func gpuLevels(base: Double, bucket: Double, into result: inout [SIMD4<Float>]) {
         result.removeAll(keepingCapacity: true)
         var current: Double?
         for i in prices.indices {
             let level = SIMD4(Float(min(max(prices[i] - base, -1e18), 1e18)), Float(cumulativeFrom[i]), Float(cumulativeTo[i]), 0)
             let slot = bucket > 0 ? (prices[i] / bucket).rounded(.down) : nil
-            if let slot, slot == current, !(lastApart && i == prices.count - 1) {
+            if let slot, slot == current {
                 result[result.count - 1].y = level.y
                 result[result.count - 1].z = level.z
             } else {
