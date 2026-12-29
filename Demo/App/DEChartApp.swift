@@ -12,13 +12,19 @@ struct DEChartApp: App {
     @State private var showcase = Showcase()
 
     /// Unit tests run inside this app as their host. They must not open or activate a window.
-    static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
+    nonisolated static let isTesting = ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil
         || ProcessInfo.processInfo.environment["XCTestBundlePath"] != nil
         || ProcessInfo.processInfo.environment["XCTestSessionIdentifier"] != nil
 
+    /// Runs without a window: unit tests, and rendering the README's video.
+    static let isHeadless = isTesting || AppEnvironment.launch.reelDirectory != nil
+
     init() {
         #if os(macOS)
-        if Self.isTesting { NSApplication.shared.setActivationPolicy(.prohibited) }
+        if Self.isHeadless { NSApplication.shared.setActivationPolicy(.prohibited) }
+        if let directory = AppEnvironment.launch.reelDirectory, !Self.isTesting {
+            Task { await Reel.render(to: directory, only: AppEnvironment.launch.reelFrames) }
+        }
         #endif
         if AppEnvironment.launch.perf {
             ChartPerfMonitor.shared.isEnabled = true
@@ -32,7 +38,7 @@ struct DEChartApp: App {
                 .frame(minWidth: 640, minHeight: 360)
         }
         #if os(macOS)
-        .defaultLaunchBehavior(Self.isTesting ? .suppressed : .automatic)
+        .defaultLaunchBehavior(Self.isHeadless ? .suppressed : .automatic)
         #endif
         .defaultSize(width: 1280, height: 720)
         .commands {
@@ -73,6 +79,8 @@ struct DEChartApp: App {
 ///     --snapshot <file.png>    render offscreen once data loads, write a PNG, quit
 ///     --playback-speed <x>     play the loaded history back at x times market speed
 ///     --depth                  show the order book's depth chart under the candles
+///     --render-reel <dir>      render the README's video offscreen as PNG frames, quit (macOS, see Scripts/make-reel.sh)
+///     --reel-frames <n,n,...>  with --render-reel: write only these frames
 ///     --perf                   show the performance HUD and log frame timing every two seconds
 ///     --front                  float the window above others without taking focus (macOS)
 struct LaunchOptions {
@@ -92,6 +100,8 @@ struct LaunchOptions {
     var front = false
     var playbackSpeed: Double?
     var depth = false
+    var reelDirectory: String?
+    var reelFrames: Set<Int>?
 
     init(arguments: [String]) {
         func value(_ flag: String) -> String? {
@@ -128,6 +138,8 @@ struct LaunchOptions {
         front = arguments.contains("--front")
         playbackSpeed = value("--playback-speed").flatMap(Double.init).flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         depth = arguments.contains("--depth")
+        reelDirectory = value("--render-reel")
+        reelFrames = value("--reel-frames").map { Set($0.split(separator: ",").compactMap { Int($0) }) }
     }
 }
 
