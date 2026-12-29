@@ -292,7 +292,7 @@ public final class ChartPlayback {
         }
         let from = min(completeCount, complete)
         let new = candleBuffer.applyPlayback(from: from, complete: history[from..<complete], forming: forming, jumps: jumps,
-                                             candlesPerSecond: candlesPerSecond)
+                                             candlesPerSecond: candlesPerSecond, time: time(at: target), interval: interval)
         completeCount = complete
         exactPosition = target
         if position != target { position = target }

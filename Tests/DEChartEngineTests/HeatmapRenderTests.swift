@@ -192,6 +192,38 @@ import Testing
         #expect(strengths.allSatisfy { abs($0 - strength) <= 2 }, "\(strengths), before \(strength)")
     }
 
+    /// A pause stays empty at every zoom, also where the books around it share a segment, and one draw is enough.
+    @Test func pausesStayEmptyWhenZoomedOut() throws {
+        // 20 books every 18 seconds, an hour without any, then two a second for 50 minutes.
+        let history = OrderBookHistory(bucketSize: 1)
+        for i in 0..<20 { history.append(makeBook(at: Double(i) * 18, levels: 15)) }
+        for i in 0..<6_000 { history.append(makeBook(at: 4_000 + Double(i) * 0.5, levels: 15)) }
+        for visible in [120.0, 400, 1_600] {
+            let image = try Self.draw(Self.renderer(Self.candles(116), history, visible: visible, right: visible))
+            let perSecond = 800 / visible / 60
+            let lit = image.litColumns(row: 320)
+            #expect(lit.filter { Double($0) > 380 * perSecond + 2 && Double($0) < 4_000 * perSecond - 2 } == [], "visible \(visible)")
+            #expect(lit.contains { Double($0) < 380 * perSecond + 2 } && lit.last! >= Int(6_950 * perSecond) - 1, "visible \(visible)")
+        }
+    }
+
+    /// Books shown for half of each second: zoomed out they must form an even band, not a pattern of gaps, in few draws.
+    @Test func shortHoldsDrawAnEvenBand() throws {
+        let history = OrderBookHistory(bucketSize: 1, maximumGap: 0.5)
+        for i in 0..<14_400 { history.append(makeBook(at: Double(i), levels: 15)) }
+        for visible in [240.0, 90, 13.3] { // 18, 6.75 and 1 seconds a pixel
+            let r = try Self.renderer(Self.candles(240), history, visible: visible, right: 240)
+            let image = try Self.draw(r)
+            #expect(image.litColumns(row: 320).count >= 799, "visible \(visible)")
+            #expect(r.core.heatmapDrawCount <= 30)
+        }
+        // Zoomed in, the pauses show: 20 pixels a book, half of them lit.
+        let slow = OrderBookHistory(bucketSize: 1, maximumGap: 7.5)
+        for i in 0..<400 { slow.append(makeBook(at: Double(i) * 15, levels: 15)) }
+        let lit = try Self.draw(Self.renderer(Self.candles(100), slow, visible: 10, right: 50)).litColumns(row: 320)
+        #expect(lit == (0..<800).filter { $0 % 20 < 10 })
+    }
+
     /// Snapshots that arrive before their candle have no place on the axis yet.
     @Test func snapshotsAheadOfTheNewestCandleWait() throws {
         let history = OrderBookHistory(bucketSize: 1)
@@ -322,6 +354,6 @@ import Testing
     @Test func uniformLayoutsMatchTheShader() {
         #expect(MemoryLayout<HeatmapUniforms>.stride == 80)
         #expect(MemoryLayout<HeatmapDrawUniforms>.stride == 48 && MemoryLayout<HeatmapDrawUniforms>.offset(of: \.endMs) == 16)
-        #expect(MemoryLayout<OrderBookColumn>.stride == 16)
+        #expect(MemoryLayout<OrderBookColumn>.stride == 20)
     }
 }

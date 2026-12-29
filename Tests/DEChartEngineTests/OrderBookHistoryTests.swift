@@ -1,4 +1,5 @@
 import Foundation
+import Metal
 import Testing
 @testable import DEChartEngine
 
@@ -91,16 +92,106 @@ struct BookGenerator: RandomNumberGenerator {
         #expect(patient.restingSize(at: bookStart.addingTimeInterval(300), price: 95) != nil)
     }
 
+    /// Seconds without anything at price 95 between two times.
+    private func empty(_ history: OrderBookHistory, _ from: Double, _ to: Double) -> Double {
+        Double(stride(from: from, to: to, by: 0.25).filter { history.restingSize(at: bookStart.addingTimeInterval($0), price: 95) == nil }.count) / 4
+    }
+
+    /// Feeds often send two books right after connecting and then settle into a slow rhythm.
+    @Test func aSlowFeedHasNoHoleAtTheStart() {
+        for first in [0.5, 1.7, 2.1] {
+            let history = OrderBookHistory(bucketSize: 1)
+            var t = 0.0
+            for i in 0..<40 {
+                history.append(makeBook(at: t))
+                // The newest book stays until about when the next one is due.
+                #expect(empty(history, t, t + 18) == 0, "book \(i), first spacing \(first)")
+                t += i == 0 ? first : 18.35
+            }
+            #expect(empty(history, 0, t - 18.35) == 0, "first spacing \(first)")
+        }
+    }
+
+    @Test func anExplicitGapAppliesFromTheFirstBook() {
+        let history = OrderBookHistory(bucketSize: 1, maximumGap: 5)
+        history.append(makeBook(at: 0))
+        #expect(empty(history, 5, 20) == 15)
+        history.append(makeBook(at: 18))
+        #expect(empty(history, 0, 5) == 0 && empty(history, 5, 18) == 13)
+    }
+
+    /// The budget holds after every append, whatever the books look like, and leaves something to show.
+    @Test(arguments: [(256 << 10, 2_048), (300 << 10, 2_048), (512 << 10, 2_048), (1 << 20, 2_048), (4 << 20, 2_048), (256 << 10, 200), (256 << 10, 2)])
+    func theBudgetIsAnUpperBound(budget: Int, rows: Int) {
+        for gap in [nil, 0.5] as [Double?] {
+            let history = OrderBookHistory(bucketSize: 1, maximumGap: gap, memoryBudget: budget)
+            var worst = 0, fewest = Int.max
+            for i in 0..<900 {
+                // Moves, jumps, and now and then a pause.
+                history.append(makeBook(at: Double(i + i / 40 * 50), mid: 100_000 + Double(i % 50) + (i % 200 == 199 ? 5_000 : 0), levels: rows / 2))
+                let segments = history.allSegments()
+                let real = segments.reduce(0) { $0 + $1.storage.buffer.allocatedSize + $1.storage.histogram.byteCount }
+                #expect(history.byteCount >= real)
+                worst = max(worst, real, history.byteCount)
+                if i > 20 { fewest = min(fewest, history.count) }
+            }
+            #expect(worst <= budget, "\(worst)")
+            #expect(fewest >= 8, "\(fewest) snapshots held")
+        }
+    }
+
+    /// A loop that never returns to the run loop must not keep the buffers it dropped alive.
+    @Test func bulkLoadsReleaseWhatTheyDrop() {
+        struct Weak { weak var buffer: (any MTLBuffer)? }
+        let history = OrderBookHistory(bucketSize: 1, memoryBudget: 1 << 20)
+        var seen: [Int64: Weak] = [:]
+        autoreleasepool {
+            for i in 0..<20_000 {
+                history.append(makeBook(at: Double(i), levels: 15))
+                if i % 50 == 0 {
+                    autoreleasepool { for s in history.allSegments() { seen[s.storage.startMs * 2 + (s.isClosed ? 1 : 0)] = Weak(buffer: s.storage.buffer) } }
+                }
+            }
+            let alive = Set(seen.values.compactMap { $0.buffer.map(ObjectIdentifier.init) }).count
+            #expect(seen.count > 30 && alive <= history.allSegments().count, "\(alive) of \(seen.count) alive")
+        }
+    }
+
+    /// Pauses must not cost a segment, and so a draw, each.
+    @Test func manyPausesShareSegments() {
+        func segments(_ gap: Double?, _ times: (Int) -> Double) -> Int {
+            let history = OrderBookHistory(bucketSize: 1, maximumGap: gap)
+            for i in 0..<14_400 { history.append(makeBook(at: times(i), levels: 5)) }
+            #expect(history.count == 14_400)
+            return history.allSegments().count
+        }
+        #expect(segments(0.5) { Double($0) } <= 30)
+        // Three quick books, then nothing for 18 seconds.
+        #expect(segments(nil) { Double($0 / 3) * 18 + Double($0 % 3) * 0.1 } <= 60)
+    }
+
     /// Compares every cell of every level with the snapshots it covers. Returns how many columns it checked.
     private func checkLevels(_ history: OrderBookHistory, _ books: [OrderBookSnapshot]) -> Int {
         var checked = 0, first = 0
         for segment in history.allSegments() {
+            // Slots that only mark a pause hold no book.
+            let start = Int64((books[first].time.timeIntervalSince1970 * 1_000).rounded())
+            var times = Set<Int64>()
+            var members: [Int?] = []
+            for i in 0..<segment.count {
+                let next = first + times.count
+                if next < books.count, start + Int64(segment.startMs(i)) == Int64((books[next].time.timeIntervalSince1970 * 1_000).rounded()) {
+                    times.insert(Int64(segment.startMs(i)))
+                    members.append(next)
+                } else {
+                    members.append(nil)
+                }
+            }
             for level in 0..<segment.levelCount {
                 for column in 0..<segment.columnCount(level: level) {
-                    let members = (column << level)..<min((column + 1) << level, segment.count)
                     var expected: [Int: UInt16] = [:]
-                    for m in members {
-                        for l in books[first + m].bids + books[first + m].asks {
+                    for m in members[(column << level)..<min((column + 1) << level, segment.count)].compactMap({ $0 }) {
+                        for l in books[m].bids + books[m].asks {
                             let code = OrderBookHistory.encode(l.size, side: .bid)
                             expected[Int(l.price.rounded())] = max(expected[Int(l.price.rounded())] ?? 0, code)
                         }
@@ -114,7 +205,7 @@ struct BookGenerator: RandomNumberGenerator {
                     }
                 }
             }
-            first += segment.count
+            first += times.count
         }
         #expect(first == books.count)
         return checked
@@ -144,7 +235,6 @@ struct BookGenerator: RandomNumberGenerator {
         }
         let history = OrderBookHistory(bucketSize: 1)
         history.append(contentsOf: books)
-        #expect(history.allSegments().map(\.count) == [100, 37, 1, 7, 64, 3])
         #expect(checkLevels(history, books) > 1_000)
     }
 

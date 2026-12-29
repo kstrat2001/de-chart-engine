@@ -52,7 +52,12 @@ public final class ChartRenderer: NSObject, MTKViewDelegate {
     public var viewport = ChartViewport() { didSet { core.update { $0.viewport = viewport } } }
     public var style = ChartStyle() { didSet { core.update { $0.style = style } } }
     /// Order book history for the "heatmap" effect. Shared by reference: snapshots appended to it show up on the next frame.
-    public var orderBook: OrderBookHistory? { didSet { core.update { $0.orderBook = orderBook } } }
+    public var orderBook: OrderBookHistory? {
+        didSet {
+            core.update { $0.orderBook = orderBook }
+            if orderBook != nil { _ = core.heatmapPipeline?.get(wait: false) } // so it is ready when the effect is
+        }
+    }
     /// Receives the last price's position for a SwiftUI label (see ChartLiveState).
     public var liveState: ChartLiveState? { didSet { core.update { $0.liveState = liveState } } }
     /// Called once on the main actor immediately after the first real chart frame commits/presents on the GPU.
@@ -357,7 +362,6 @@ final class ChartRenderCore: @unchecked Sendable {
         var line: any MTLRenderPipelineState
         var composite: any MTLRenderPipelineState
         var grid: any MTLRenderPipelineState
-        var heatmap: any MTLRenderPipelineState
     }
 
     enum Blend { case off, over, max }
@@ -423,6 +427,7 @@ final class ChartRenderCore: @unchecked Sendable {
     private(set) var shaderPasses: ChartShaderPasses?
     /// Exists only while the heatmap effect is on and has a history.
     private var heatmap: HeatmapLayer?
+    private(set) var heatmapPipeline: HeatmapPipeline?
     /// First candle whose time the heatmap layer hasn't seen.
     private var heatmapDirty = 0
 
@@ -518,7 +523,9 @@ final class ChartRenderCore: @unchecked Sendable {
             )
             let pipeMs = (CACurrentMediaTime() - tPipe0) * 1000.0
             pipelines = Pipelines(candle: states[0], volume: states[1], fill: states[2], line: states[3],
-                                  composite: states[4], grid: states[5], heatmap: states[6])
+                                  composite: states[4], grid: states[5])
+            heatmapPipeline = HeatmapPipeline(device: device, cacheDirectory: pipelineCacheDirectory, metallibURL: metallibURL,
+                                              useInMemoryCache: useInMemoryShaderCache)
             shaderDiagnostics = ChartShaderDiagnostics(
                 source: loaded.source,
                 libraryLoadMs: libMs,
@@ -541,7 +548,6 @@ final class ChartRenderCore: @unchecked Sendable {
         PipelineSpec("line", "line_vertex", "line_fragment", .off, .max),
         PipelineSpec("composite", "composite_vertex", "composite_fragment", .over, .off),
         PipelineSpec("grid", "grid_vertex", "grid_fragment", .over, .off),
-        PipelineSpec("heatmap", "heatmap_vertex", "heatmap_fragment", .over, .off),
     ]
 
     /// Builds one pipeline per spec, through the on-disk archive for this fingerprint. Shared with DepthRenderCore.
@@ -1190,7 +1196,7 @@ final class ChartRenderCore: @unchecked Sendable {
         labelState.axisMax = shownRange.max
         state.liveState?.set(labelState)
 
-        prepareHeatmap(state, slot: slot, camera: .init(lo: lo, hi: hi, candles: visibleCandleRange, minPrice: shownRange.min,
+        prepareHeatmap(state, slot: slot, animate: animate, camera: .init(lo: lo, hi: hi, candles: visibleCandleRange, minPrice: shownRange.min,
                                                         maxPrice: shownRange.max, base: base, size: viewportSize))
 
         return Frame(buffer: buffer, candleBuffer: data.candles, lineBuffer: data.line, volumeBuffer: data.volume,
@@ -1200,17 +1206,19 @@ final class ChartRenderCore: @unchecked Sendable {
     }
 
     /// Creates the heatmap layer when the effect is on, and drops it once the GPU is done after it was switched off.
-    private func prepareHeatmap(_ state: RenderInputs, slot: Int, camera: HeatmapLayer.Camera) {
+    private func prepareHeatmap(_ state: RenderInputs, slot: Int, animate: Bool, camera: HeatmapLayer.Camera) {
         guard let history = state.orderBook, state.effects.isEnabled("heatmap"), let device else {
             if let layer = heatmap, layer.retire(frame: frameNumber) { heatmap = nil }
             return
         }
+        // On screen the chart goes on without the heatmap for the few frames its first pipeline takes.
+        guard let pipeline = heatmapPipeline?.get(wait: !animate) else { return }
         if heatmap == nil {
             heatmap = HeatmapLayer(device: device) { [unowned self] in swapResidency(old: $0, new: $1) }
             heatmapDirty = 0
         }
         heatmap?.prepare(history: history, candles: candles, candlesDirtyFrom: heatmapDirty, camera: camera,
-                         effects: state.effects, slot: slot, frame: frameNumber)
+                         motion: motion, pipeline: pipeline, effects: state.effects, slot: slot, frame: frameNumber)
         heatmapDirty = Int.max
     }
 
@@ -1340,7 +1348,7 @@ final class ChartRenderCore: @unchecked Sendable {
                 encoder.setFragmentBuffer(frame.buffer, offset: Self.lineUniformsOffset, index: 3)
             }
             for d in frame == nil ? [] : heatmap?.draws ?? [] {
-                encoder.setRenderPipelineState(pipelines.heatmap)
+                encoder.setRenderPipelineState(d.pipeline)
                 encoder.setVertexBuffer(d.uniforms, offset: 0, index: 8)
                 encoder.setVertexBuffer(d.uniforms, offset: d.uniformsOffset, index: 9)
                 encoder.setVertexBuffer(d.headers, offset: 0, index: 11)
@@ -1396,7 +1404,7 @@ final class ChartRenderCore: @unchecked Sendable {
                 encoder.setArgumentTable(argumentTable, stages: [.vertex, .fragment])
             }
             for d in frame == nil ? [] : heatmap?.draws ?? [] {
-                encoder.setRenderPipelineState(pipelines.heatmap)
+                encoder.setRenderPipelineState(d.pipeline)
                 argumentTable.setAddress(d.uniforms.gpuAddress, index: 8)
                 argumentTable.setAddress(d.uniforms.gpuAddress + UInt64(d.uniformsOffset), index: 9)
                 argumentTable.setAddress(d.headers.gpuAddress + UInt64(d.cellsOffset), index: 10)

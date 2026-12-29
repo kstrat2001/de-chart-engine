@@ -7,7 +7,7 @@ extension EffectLibrary {
     public static let heatmap = EffectManifest(
         id: "heatmap",
         name: "Order book heatmap",
-        summary: "Resting order book size over time and price, behind the candles.",
+        summary: "Resting order book size over time and price, behind the candles. Shows nothing until the chart is given an order book.",
         enabledByDefault: false,
         strengthKey: "opacity",
         parameters: [

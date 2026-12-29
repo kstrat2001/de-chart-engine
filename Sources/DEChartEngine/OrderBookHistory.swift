@@ -13,7 +13,7 @@ import os
 /// ```
 ///
 /// Each snapshot becomes one column that covers only the prices its book spans, so there is no fixed price
-/// window to move or rebase when the market trends. Columns live in segments of up to 1,024 snapshots, together
+/// window to move or rebase when the market trends. Columns live in segments of up to 1,024, together
 /// with coarser copies in time and price that hold the largest size they cover, for zoomed-out charts.
 /// Written cells never change: an append writes new memory only, which is why the GPU needs no copies of it.
 /// When the history outgrows `memoryBudget`, its oldest segments are dropped.
@@ -41,9 +41,11 @@ public final class OrderBookHistory: @unchecked Sendable {
     /// Prices kept per snapshot, in buckets, centered on the middle of the book. Levels further out are ignored.
     public static let maximumBuckets = 2_048
 
-    /// Upper bound for the cell memory, in bytes (at least 256 KiB).
+    /// Upper bound for `byteCount`, in bytes (at least 256 KiB). A chart needs a small working area besides, and may hold on
+    /// to a dropped part for a moment, until the GPU is done with it.
     public let memoryBudget: Int
-    /// A snapshot is shown until the next one, but for no longer than this many seconds. `nil` allows ten times the usual spacing.
+    /// A snapshot is shown until the next one, unless that comes later than this many seconds: the pause then stays empty.
+    /// `nil` allows ten times the usual spacing, once eight spacings are known.
     public let maximumGap: TimeInterval?
 
     private struct Published {
@@ -63,16 +65,20 @@ public final class OrderBookHistory: @unchecked Sendable {
     private var lastMs: Int64?
     private var spacings: [Int64] = []
     private var spacingIndex = 0
-    private var holdMs: Int64 = 1_000
+    /// The newest snapshot is shown until here while nothing newer has come.
+    private var heldUntil: Int64 = 0
+    /// Snapshots since the last pause, and the power of two that books after a pause are aligned to in their segment.
+    private var runLength = 0
+    private var alignment = 1
     private var histogram = SizeHistogram()
     private var cellsPerColumn: Double?
     private var scratch = ColumnScratch()
 
     /// - Parameters:
     ///   - bucketSize: height of one price bucket. Levels in the same bucket add up. `nil` takes the first snapshot's own price step.
-    ///   - maximumGap: longest time in seconds a snapshot stays on screen without a newer one; longer pauses stay empty.
-    ///     `nil` allows ten times the usual spacing of the snapshots.
-    ///   - memoryBudget: upper bound for the cells in bytes; the oldest snapshots are dropped beyond it.
+    ///   - maximumGap: longest pause in seconds that the snapshot before it fills; longer ones stay empty.
+    ///     `nil` allows ten times the usual spacing of the snapshots, once eight spacings are known.
+    ///   - memoryBudget: upper bound for the memory in bytes; the oldest snapshots are dropped beyond it.
     public init(bucketSize: Double? = nil, maximumGap: TimeInterval? = nil, memoryBudget: Int = OrderBookHistory.defaultMemoryBudget) {
         let bucket = bucketSize.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
         requestedBucket = bucket
@@ -87,7 +93,7 @@ public final class OrderBookHistory: @unchecked Sendable {
     public var count: Int { published.withLockUnchecked { $0.count } }
     /// `true` when no snapshots are held.
     public var isEmpty: Bool { count == 0 }
-    /// Memory allocated for cells, in bytes.
+    /// Memory held for the snapshots, in bytes.
     public var byteCount: Int { published.withLockUnchecked { $0.byteCount } }
     /// Times of the oldest and newest snapshot held.
     public var timeRange: ClosedRange<Date>? {
@@ -103,8 +109,15 @@ public final class OrderBookHistory: @unchecked Sendable {
     /// - Returns: `false` if the snapshot was ignored.
     @discardableResult
     public func append(_ snapshot: OrderBookSnapshot) -> Bool {
-        writeLock.lock()
-        defer { writeLock.unlock() }
+        // Metal hands out autoreleased references: in a long loop, dropped buffers would live until its caller returns.
+        autoreleasepool {
+            writeLock.lock()
+            defer { writeLock.unlock() }
+            return write(snapshot)
+        }
+    }
+
+    private func write(_ snapshot: OrderBookSnapshot) -> Bool {
         let seconds = snapshot.time.timeIntervalSince1970
         guard seconds.isFinite, abs(seconds) < 1e14 else { return false }
         let ms = Int64((seconds * 1000).rounded())
@@ -121,42 +134,59 @@ public final class OrderBookHistory: @unchecked Sendable {
         if let lastMs {
             let spacing = ms - lastMs
             // Judged against the usual spacing before this one, so a pause can't raise its own limit.
-            let limit = maximumGap.map { $0 * 1000 } ?? (spacings.isEmpty ? .infinity : Double(typicalSpacing) * 10)
+            let limit = maximumGap.map { $0 * 1000 } ?? (knowsSpacing ? Double(typicalSpacing) * 10 : .infinity)
             contiguous = Double(spacing) <= limit
             if spacings.count < 16 { spacings.append(spacing) } else { spacings[spacingIndex % 16] = spacing }
             spacingIndex += 1
-            holdMs = max(1, min(typicalSpacing, Int64(min(limit, 1e15))))
         }
 
-        if let writer, !(contiguous && writer.fits(scratch, ms: ms, bucket: bucket)) {
+        // Books on both sides of a pause share a segment, unless the run before it was long enough to have its own.
+        var pads = 0, fits = writer != nil
+        if let writer {
+            if !contiguous {
+                alignment = max(Self.powerOfTwo(from: min(runLength, Self.longestSharedRun)), alignment / 2)
+                pads = writer.pads(alignment: alignment)
+                fits = runLength <= Self.longestSharedRun
+            }
+            fits = fits && writer.fits(scratch, pads: pads, ms: ms, bucket: bucket)
+        }
+        if let writer, !fits {
             close(writer, nextMs: contiguous ? ms : nil)
             self.writer = nil
         }
         var opened: OrderBookSegment?
         if writer == nil {
-            guard let new = OrderBookSegmentWriter(device: device, ms: ms, bucket: bucket, first: scratch,
-                                                   cellsPerColumn: cellsPerColumn, byteLimit: min(8 << 20, memoryBudget / 4)) else { return false }
+            let capacity = OrderBookSegmentWriter.capacity(first: scratch, cellsPerColumn: cellsPerColumn, byteLimit: min(8 << 20, memoryBudget / 4))
+            makeRoom(for: OrderBookStorage.byteCount(columns: capacity.columns, cells: capacity.cells), keeping: 0)
+            guard let new = OrderBookSegmentWriter(device: device, ms: ms, bucket: bucket, first: scratch, capacity: capacity) else { return false }
             writer = new
             opened = OrderBookSegment(storage: new.storage, count: 0, endMs: 0, isClosed: false)
         }
         guard let writer else { return false }
+        if opened == nil, pads > 0 { writer.appendPads(pads, from: heldUntil, until: ms) }
         writer.append(scratch, ms: ms, histogram: &histogram)
         lastMs = ms
+        runLength = contiguous ? runLength + 1 : 1
+        let hold = knowsSpacing ? typicalSpacing : max(spacings.max() ?? 0, Self.firstHoldMs)
+        heldUntil = ms + max(1, min(hold, Int64(min((maximumGap ?? .infinity) * 1000, 1e15))))
 
-        let endMs = writer.relative(ms + holdMs)
+        let endMs = writer.relative(heldUntil)
         let scale = histogram.scale()
         published.withLockUnchecked { p in
             if let opened {
                 p.segments.append(opened)
                 p.byteCount += opened.storage.byteCount
             }
-            p.segments[p.segments.count - 1].count = writer.count
-            p.segments[p.segments.count - 1].endMs = endMs
+            let last = p.segments.count - 1
+            p.segments[last].count = writer.count
+            p.segments[last].books = writer.books
+            p.segments[last].averageHoldMs = writer.averageHoldMs
+            p.segments[last].holes = writer.holes
+            p.segments[last].endMs = endMs
             p.count += 1
             p.bucketSize = requestedBucket
             p.scale = scale
         }
-        if opened != nil { evict() }
         return true
     }
 
@@ -175,20 +205,34 @@ public final class OrderBookHistory: @unchecked Sendable {
         lastMs = nil
         spacings = []
         spacingIndex = 0
-        holdMs = 1_000
+        runLength = 0
+        alignment = 1
         histogram = SizeHistogram()
         cellsPerColumn = nil
         published.withLockUnchecked { $0 = Published(bucketSize: requestedBucket) }
     }
 
+    /// How long the newest book stays while the usual spacing isn't known: longer than slow feeds take between two books.
+    private static let firstHoldMs: Int64 = 20_000
+    /// Longer runs end their segment at a pause. Aligning the next run behind them would waste too many columns.
+    private static let longestSharedRun = 64
+
+    /// Feeds often send a few books at once after connecting, so the first spacings say little.
+    private var knowsSpacing: Bool { spacings.count >= 8 }
     /// Median of the recent spacings, so one pause or burst doesn't move it.
     private var typicalSpacing: Int64 { spacings.sorted()[spacings.count / 2] }
+
+    private static func powerOfTwo(from n: Int) -> Int { n < 2 ? 1 : 1 << (Int.bitWidth - (n - 1).leadingZeroBitCount) }
 
     private func close(_ writer: OrderBookSegmentWriter, nextMs: Int64?) {
         writer.finish()
         cellsPerColumn = Double(writer.cellsUsed) / Double(max(writer.count, 1))
         // A segment cut short gives back the memory it reserved. Frames in flight keep the original alive.
-        let storage = writer.compacted() ?? writer.storage
+        var storage = writer.storage
+        if let bytes = writer.compactedByteCount {
+            makeRoom(for: bytes, keeping: 1)
+            storage = writer.compacted() ?? storage
+        }
         published.withLockUnchecked { p in
             guard let last = p.segments.indices.last else { return }
             p.byteCount += storage.byteCount - p.segments[last].storage.byteCount
@@ -198,12 +242,13 @@ public final class OrderBookHistory: @unchecked Sendable {
         }
     }
 
-    private func evict() {
+    /// Drops the oldest segments, all but `keeping`, until `bytes` more fit into the budget.
+    private func makeRoom(for bytes: Int, keeping: Int) {
         let dropped = published.withLockUnchecked { p -> [OrderBookSegment] in
             var n = 0
-            while p.byteCount > memoryBudget, n < p.segments.count - 1 {
+            while p.byteCount + bytes > memoryBudget, n < p.segments.count - keeping {
                 p.byteCount -= p.segments[n].storage.byteCount
-                p.count -= p.segments[n].count
+                p.count -= p.segments[n].books
                 n += 1
             }
             guard n > 0 else { return [] }
@@ -222,11 +267,12 @@ public final class OrderBookHistory: @unchecked Sendable {
     }
 
     /// The largest size that rested in `prices` between two times: what one pixel of a zoomed-out heatmap shows.
-    func largestSize(from: Date, to: Date, prices: ClosedRange<Double>) -> RestingSize? {
+    /// Nothing after `until` counts.
+    func largestSize(from: Date, to: Date, prices: ClosedRange<Double>, until: Int64? = nil) -> RestingSize? {
         let a = from.timeIntervalSince1970 * 1000, b = to.timeIntervalSince1970 * 1000
         guard a.isFinite, b.isFinite, abs(a) < 1e17, abs(b) < 1e17, a <= b, prices.lowerBound.isFinite, prices.upperBound.isFinite else { return nil }
         var best: (code: UInt16, bucket: Int, size: Double) = (0, 0, 1)
-        for segment in view(from: Int64(a.rounded(.down)), to: Int64(b.rounded(.down))).segments {
+        for segment in view(from: Int64(a.rounded(.down)), to: Int64(b.rounded(.down)), until: until).segments {
             let bucketSize = segment.storage.bucketSize
             guard let lo = Self.bucketIndex(prices.lowerBound, bucketSize), let hi = Self.bucketIndex(prices.upperBound, bucketSize) else { continue }
             if let found = segment.largest(from: a - Double(segment.storage.startMs), to: b - Double(segment.storage.startMs), buckets: lo...hi),
@@ -238,9 +284,9 @@ public final class OrderBookHistory: @unchecked Sendable {
         return RestingSize(price: Double(best.bucket) * best.size, size: size, side: side)
     }
 
-    /// The largest order on each side of the newest snapshot.
-    func newestWalls() -> (bid: RestingSize?, ask: RestingSize?) {
-        guard let segment = published.withLockUnchecked({ $0.segments.last }), segment.count > 0 else { return (nil, nil) }
+    /// The largest order on each side of the newest snapshot, or of the newest one at `until`.
+    func newestWalls(until: Int64? = nil) -> (bid: RestingSize?, ask: RestingSize?) {
+        guard let segment = view(from: .min, to: .max, until: until).segments.last, segment.count > 0 else { return (nil, nil) }
         var best: [Side: RestingSize] = [:]
         for (bucket, code) in segment.cells(level: 0, column: segment.count - 1, priceLevel: 0) {
             guard let (size, side) = Self.decode(code), size > best[side]?.size ?? 0 else { continue }
@@ -249,8 +295,17 @@ public final class OrderBookHistory: @unchecked Sendable {
         return (best[.bid], best[.ask])
     }
 
-    /// The segments that overlap a time range, and how sizes map to intensity.
-    func view(from: Int64, to: Int64) -> (segments: [OrderBookSegment], scale: OrderBookScale) {
+    /// The segments that overlap a time range, and how sizes map to intensity. With `until`, the segments are as they
+    /// were at that time; the scale isn't (see OrderBookScaleCursor).
+    func view(from: Int64, to: Int64, until: Int64? = nil) -> (segments: [OrderBookSegment], scale: OrderBookScale) {
+        let to = min(to, until ?? to)
+        var (segments, scale) = overlapping(from: from, to: to)
+        // Only the last one can reach past `until`.
+        if let until, let last = segments.popLast(), let cut = last.cut(at: until) { segments.append(cut) }
+        return (segments, scale)
+    }
+
+    private func overlapping(from: Int64, to: Int64) -> (segments: [OrderBookSegment], scale: OrderBookScale) {
         published.withLockUnchecked { p in
             var lo = 0, hi = p.segments.count
             while lo < hi {
@@ -264,6 +319,9 @@ public final class OrderBookHistory: @unchecked Sendable {
     }
 
     func allSegments() -> [OrderBookSegment] { published.withLockUnchecked { $0.segments } }
+
+    /// Every segment, and the scale over all of them.
+    func contents() -> (segments: [OrderBookSegment], scale: OrderBookScale) { published.withLockUnchecked { ($0.segments, $0.scale) } }
 
     // MARK: Encoding
 
@@ -330,10 +388,21 @@ struct SizeHistogram {
     static let shift: UInt16 = 6
     private(set) var bins = [Int32](repeating: 0, count: 512)
     private(set) var total = 0
+    var byteCount: Int { bins.count * 4 }
 
     mutating func add(_ code: UInt16) {
         bins[Int((code & 0x7FFF) >> Self.shift)] += 1
         total += 1
+    }
+
+    mutating func remove(_ code: UInt16) {
+        bins[Int((code & 0x7FFF) >> Self.shift)] -= 1
+        total -= 1
+    }
+
+    mutating func add(_ other: SizeHistogram) {
+        for i in bins.indices { bins[i] += other.bins[i] }
+        total += other.total
     }
 
     mutating func subtract(_ other: SizeHistogram) {

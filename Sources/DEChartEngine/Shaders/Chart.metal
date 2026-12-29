@@ -57,11 +57,13 @@ static inline float4 toClip(float2 px, float2 size) {
     return float4(px / size * 2.0 - 1.0, 0.0, 1.0);
 }
 
+#if !defined(DECHART_ONLY_HEATMAP)
 static inline float2 dataToPx(int index, float value, constant ChartUniforms &u) {
     float x = (float(index - u.xOrigin) + 0.5 - u.xLo) * u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
     float y = (value - u.yLo) * u.viewportSize.y / max(u.yHi - u.yLo, 1e-9);
     return float2(x, y);
 }
+#endif
 
 static inline float2 quadCorner(uint vid) {
     uint c = vid % 6;
@@ -69,6 +71,7 @@ static inline float2 quadCorner(uint vid) {
                   (c == 2 || c == 4 || c == 5) ? 1.0 : 0.0);
 }
 
+#if !defined(DECHART_ONLY_HEATMAP) // the chart and the heatmap are compiled apart, see ShaderLibrary.Part
 // MARK: Candles (12 vertices per instance: wick quad then body quad)
 
 struct CandleVertexOut {
@@ -408,6 +411,9 @@ fragment float4 composite_fragment(CompositeOut in [[stage_in]], float4 layer [[
 }
 #endif
 
+#endif
+
+#if !defined(DECHART_WITHOUT_HEATMAP)
 // MARK: Order book heatmap (one quad per column: a snapshot, or the maximum over several)
 
 // Layouts must match HeatmapUniforms and HeatmapDrawUniforms (HeatmapLayer.swift) and OrderBookColumn
@@ -438,14 +444,15 @@ struct HeatmapDrawUniforms {
     float referencePrice;
     float bucketSize;
     float bucketsPerPixel;
-    uint _pad;
+    uint level;
 };
 
 struct HeatmapColumn {
     uint offset;
     int low;
-    uint rows;
+    uint rows;            // 0 in a pause
     uint startMs;
+    uint endMs;           // 0: until the snapshot after it. In a pause: when the next book comes, if known
 };
 
 constant int HEATMAP_PRICE_LEVELS = 6;
@@ -491,12 +498,24 @@ vertex HeatmapOut heatmap_vertex(uint vid [[vertex_id]],
     float pixels = u.viewportSize.x / max(u.xHi - u.xLo, 1e-3);
     float x = (heatmapPosition(d.startMs + long(c.startMs), u, h, d, times) - u.xLo) * pixels;
     if (q.x > 0.5) {
-        // A column lasts until the next one starts.
+        // A column lasts until the snapshot after it, whose own column comes first in the buffer.
         bool isLast = iid + 1 >= d.firstHeader + d.count;
-        uint t = isLast ? d.endMs : columns[iid + 1].startMs;
+        uint t = c.endMs != 0 ? min(c.endMs, d.endMs) : isLast ? d.endMs : columns[(iid + 1 - d.firstHeader) << d.level].startMs;
         float end = (heatmapPosition(d.startMs + long(t), u, h, d, times) - u.xLo) * pixels;
-        // The last one may hold only a few snapshots. A full pixel keeps it from falling between two pixel centers.
-        x = isLast && end > x ? max(end, x + 1.0) : end;
+        uint resumes = d.endMs;
+        if (!isLast) {
+            HeatmapColumn next = columns[iid + 1];
+            resumes = next.rows > 0 ? next.startMs : max(next.endMs, t);
+        }
+        float light = resumes > t ? (heatmapPosition(d.startMs + long(resumes), u, h, d, times) - u.xLo) * pixels : end;
+        if (light > end && light - end < 1.0) {
+            x = light; // a pause shorter than a pixel would flicker while panning
+        } else {
+            // With nothing behind it, the column may hold only a few snapshots. A full pixel keeps it from falling
+            // between two pixel centers.
+            bool endsHere = isLast || c.endMs != 0 || columns[(iid + 1 - d.firstHeader) << d.level].rows == 0;
+            x = endsHere && end > x ? max(end, x + 1.0) : end;
+        }
     }
 
     // Buckets are centered on their price.
@@ -554,3 +573,4 @@ fragment float4 heatmap_fragment(HeatmapOut in [[stage_in]],
     float alpha = h.opacity * min(t * 1.15, 1.0) * mix(side.a, 1.0, wall);
     return float4(color * alpha, alpha);
 }
+#endif
