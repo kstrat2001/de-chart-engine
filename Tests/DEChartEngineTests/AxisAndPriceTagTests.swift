@@ -87,6 +87,42 @@ import Testing
         #expect(shown == fresh)
     }
 
+    /// The app may show a readout at the top left. A tag behind it can't be read.
+    @Test func tagsKeepClearOfTheTop() async throws {
+        let buffer = ChartCandleBuffer(maxCandles: 100), live = ChartLiveState()
+        _ = buffer.replaceAll(candles())
+        live.set(snapshot(99, 101))
+        // White text, from the top down. Lines and outlines have a color.
+        func textRows(inset: CGFloat, prices: [Double]) async throws -> [Int] {
+            var style = ChartStyle()
+            style.tagTopInset = inset
+            let lines = prices.map { ChartPriceLine(id: "\($0)", price: $0, color: [0.6, 0.4, 1, 1], tag: "ALERT") }
+            let view = host(PriceLinesOverlay(
+                lines: lines, candles: [], candleBuffer: buffer, lineValues: nil, series: .candles, viewport: ChartViewport(),
+                size: size, style: style, showsPriceLabels: false, liveState: live, background: style.background, showsLivePriceLabel: false
+            ))
+            _ = try await picture(view)
+            let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds)!
+            view.cacheDisplay(in: view.bounds, to: rep)
+            let scale = rep.pixelsHigh / Int(size.height)
+            return (0..<Int(size.height)).filter { y in
+                (8..<80).contains { x in
+                    guard let c = rep.colorAt(x: x * scale, y: y * scale)?.usingColorSpace(.sRGB) else { return false }
+                    return min(c.redComponent, c.greenComponent, c.blueComponent) > 0.7
+                }
+            }
+        }
+        let top = try #require(try await textRows(inset: 0, prices: [100.95]).first)
+        #expect(top < 20)
+        let moved = try await textRows(inset: 44, prices: [100.95, 100.9])
+        #expect(try #require(moved.first) >= 44)
+        #expect(moved.count > 12, "both tags are there")
+        // One that is already below stays at its price.
+        #expect(try await textRows(inset: 44, prices: [100]) == textRows(inset: 0, prices: [100]))
+        // An inset larger than the chart doesn't push the tags out of it.
+        #expect(try #require(try await textRows(inset: 900, prices: [100.95]).last) < 400)
+    }
+
     // MARK: Decimals
 
     @Test func decimalsOfAPrice() async throws {

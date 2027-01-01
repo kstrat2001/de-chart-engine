@@ -218,7 +218,7 @@ struct PriceLinesOverlay: View {
         let tagPlaced = PriceLineLabelLayout.stack(
             tags.enumerated().map { i, t in .init(id: String(i), anchorY: t.anchorY, height: t.height, price: t.item.line.price) },
             gap: Self.stackGap,
-            bounds: 0...size.height
+            bounds: min(max(style.tagTopInset, 0), size.height / 2)...size.height
         )
         // Keyed by the tag's index in tags.
         var tagCenter: [Int: CGFloat] = [:]

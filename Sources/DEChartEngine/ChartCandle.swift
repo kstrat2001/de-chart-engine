@@ -96,6 +96,8 @@ public struct ChartStyle: Sendable, Equatable {
     public var axisPlacement = ChartAxisPlacement.overlay
     /// Decimals of the market's prices, for the live price, the crosshair and price lines. `nil` takes them from the newest candle.
     public var priceFractionDigits: Int?
+    /// Points at the top left that the tags of price lines keep clear, for a readout the app shows there.
+    public var tagTopInset: CGFloat = 0
     /// Shows the interactive crosshair and OHLCV readout in `ChartView` when the "crosshair" effect is enabled.
     public var showsCrosshair = true
     /// Bottom volume histogram appearance.
