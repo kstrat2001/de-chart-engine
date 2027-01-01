@@ -141,6 +141,34 @@ import Testing
         #expect(years.ticks.map(\.label) == ["2024", "2025", "2026", "2027"])
     }
 
+    /// One label says too little: a phone shows a few.
+    @Test func aPhoneShowsSeveralTimes() throws {
+        for (seconds, visible) in [(60.0, 110.0), (300, 110), (900, 110), (3600, 110), (14400, 110), (86400, 110)] {
+            let all = candles(1000, seconds: seconds)
+            for end in stride(from: 800.0, through: 1000, by: 7) {
+                let axes = try #require(GridAxes.make(range: (1, 2), candles: all, lo: end - visible, hi: end, size: CGSize(width: 335, height: 400)))
+                let x = try #require(axes.time).ticks.map { axes.xFraction($0.index) * 335 }
+                #expect(x.count >= 2, "\(seconds) s, end \(end)")
+                #expect((zip(x.dropFirst(), x).map { $0 - $1 }.min() ?? 64) >= 62, "\(seconds) s, end \(end)")
+            }
+        }
+    }
+
+    /// The price under the live price would stick out behind it.
+    @Test func noAxisPriceBehindTheLivePrice() {
+        let buffer = ChartCandleBuffer(maxCandles: 100)
+        _ = buffer.replaceAll(candles())
+        func labels(tag: Double?) -> [Double] {
+            let axis = AxisLabels(candles: [], candleBuffer: buffer, lineValues: nil, series: .candles, viewport: ChartViewport(), size: size,
+                                  showsPrice: true, showsTime: false, axisMin: 99, axisMax: 101, tagFraction: tag)
+            return axis.shownPrices.map(\.value)
+        }
+        let all = labels(tag: nil)
+        #expect(all.contains(100))
+        #expect(labels(tag: 0.52) == all.filter { $0 != 100 })
+        #expect(labels(tag: 0.58) == all)
+    }
+
     /// Daily candles start at 00:00 UTC, which is the evening before in New York.
     @Test func dailyCandlesKeepTheirDate() async throws {
         let day = Date(timeIntervalSince1970: 1_734_220_800) // 2024-12-15 00:00 UTC

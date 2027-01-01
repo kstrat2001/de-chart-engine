@@ -245,7 +245,9 @@ public struct GridAxes: Sendable, Equatable {
         return GridAxes(
             valueMin: range.min, valueMax: range.max, lo: lo, hi: hi,
             price: GridTicks.priceAxis(min: range.min, max: range.max, targetCount: target),
-            time: GridTicks.timeAxis(candles: candles, lo: lo, hi: hi, widthPoints: Double(size.width), timeZone: timeZone))
+            time: GridTicks.timeAxis(candles: candles, lo: lo, hi: hi, widthPoints: Double(size.width),
+                                     // Narrow charts have room for more than two labels only if they stand closer.
+                                     minSpacing: Swift.min(Swift.max(Double(size.width) / 5, 64), 90), timeZone: timeZone))
     }
 }
 

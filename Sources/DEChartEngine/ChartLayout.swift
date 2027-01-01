@@ -72,19 +72,45 @@ struct LiveStateObserver: View {
 }
 
 #if os(iOS)
+/// Scrolls with one finger. A drag gesture would also follow the two fingers of a pinch, and undo its zoom.
+struct OneFingerPan: UIGestureRecognizerRepresentable {
+    let onChanged: (CGFloat) -> Void
+    let onEnded: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> SimultaneousGestures { SimultaneousGestures() }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let recognizer = UIPanGestureRecognizer()
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.delegate = context.coordinator
+        return recognizer
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        switch recognizer.state {
+        case .began, .changed: onChanged(recognizer.translation(in: recognizer.view).x)
+        default: onEnded()
+        }
+    }
+}
+
+final class SimultaneousGestures: NSObject, UIGestureRecognizerDelegate {
+    func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        !(recognizer is UIPanGestureRecognizer && other is UIPanGestureRecognizer) // the chart or the scroll view around it
+    }
+}
+
 /// Holding a finger on the chart shows the crosshair there at once, also before the finger moves.
 struct CrosshairHold: UIGestureRecognizerRepresentable {
-    /// A finger that moved further pans the chart instead.
-    static let slop: CGFloat = 8
     let state: CrosshairState
     let isEnabled: Bool
 
-    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator { Coordinator() }
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> SimultaneousGestures { SimultaneousGestures() }
 
     func makeUIGestureRecognizer(context: Context) -> UILongPressGestureRecognizer {
         let recognizer = UILongPressGestureRecognizer()
         recognizer.minimumPressDuration = 0.25
-        recognizer.allowableMovement = Self.slop
+        recognizer.allowableMovement = 8 // further scrolls the chart instead
         recognizer.delegate = context.coordinator
         recognizer.isEnabled = isEnabled
         return recognizer
@@ -103,10 +129,6 @@ struct CrosshairHold: UIGestureRecognizerRepresentable {
             state.isHeld = false
             state.location = nil
         }
-    }
-
-    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        func gestureRecognizer(_ recognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool { true }
     }
 }
 #endif

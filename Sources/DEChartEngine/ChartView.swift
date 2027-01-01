@@ -153,20 +153,15 @@ public struct ChartView: View {
                 .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                 .background(style.axisPlacement == .outside ? style.backgroundColor : .clear)
                 .contentShape(Rectangle())
+                #if os(iOS)
+                .gesture(OneFingerPan { pan(by: $0, width: plot.width) } onEnded: { dragStart = nil })
+                #else
                 .gesture(
-                    DragGesture(minimumDistance: Self.panDistance)
-                        .onChanged { value in
-                            guard !crosshairState.isHeld else { return dragStart = nil }
-                            // From where the pan began, so the chart doesn't jump by the distance that started it.
-                            let start = dragStart ?? (viewport, value.translation.width)
-                            dragStart = start
-                            var vp = start.viewport
-                            let width = max(plot.width, 1)
-                            vp.pan(byCandles: (value.translation.width - start.x) / width * vp.visibleCount, candleCount: sampleCount)
-                            viewport = vp
-                        }
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { pan(by: $0.translation.width, width: plot.width) }
                         .onEnded { _ in dragStart = nil }
                 )
+                #endif
                 .simultaneousGesture(
                     MagnifyGesture()
                         .onChanged { value in
@@ -190,7 +185,7 @@ public struct ChartView: View {
                         LiveAxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
                                        lineValues: lineValues, series: series, viewport: viewport, size: plot, gutter: gutter,
                                        showsPrice: style.showsPriceLabels,
-                                       showsTime: showsTime, liveState: liveState)
+                                       showsTime: showsTime, showsTag: effects.bool("live", "label"), liveState: liveState)
                     } else {
                         AxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
                                    lineValues: lineValues, series: series, viewport: viewport, size: plot, gutter: gutter,
@@ -290,11 +285,15 @@ public struct ChartView: View {
                      shaders: shaders, onShaderStatusChange: onShaderStatusChange)
     }
 
-    #if os(iOS)
-    private static let panDistance = CrosshairHold.slop
-    #else
-    private static let panDistance: CGFloat = 2
-    #endif
+    private func pan(by x: CGFloat, width: CGFloat) {
+        guard !crosshairState.isHeld, magnifyStart == nil else { return dragStart = nil }
+        // From where the pan began, so the chart doesn't jump by the distance that started it.
+        let start = dragStart ?? (viewport, x)
+        dragStart = start
+        var vp = start.viewport
+        vp.pan(byCandles: (x - start.x) / max(width, 1) * vp.visibleCount, candleCount: sampleCount)
+        viewport = vp
+    }
 
     /// The live price and the ends of the price axis, as their labels write them.
     private func priceTexts(height: CGFloat) -> [String] {
@@ -347,6 +346,7 @@ struct LiveAxisLabels: View {
     var gutter: CGSize = .zero
     let showsPrice: Bool
     let showsTime: Bool
+    var showsTag = false
     let liveState: ChartLiveState
     @State private var revision = 0
     @State private var cache = AxisCache()
@@ -356,7 +356,8 @@ struct LiveAxisLabels: View {
         let drawn = liveState.snapshot
         AxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
                    lineValues: lineValues, series: series, viewport: viewport, size: size, gutter: gutter,
-                   showsPrice: showsPrice, showsTime: showsTime, axisMin: drawn.axisMin, axisMax: drawn.axisMax, cache: cache)
+                   showsPrice: showsPrice, showsTime: showsTime, axisMin: drawn.axisMin, axisMax: drawn.axisMax,
+                   tagFraction: showsTag && drawn.isVisible ? drawn.yFraction : nil, cache: cache)
             .background(LiveStateObserver(state: liveState, revision: $revision))
     }
 }
@@ -430,17 +431,34 @@ struct AxisLabels: View, Equatable {
     /// The price range the renderer drew, which may still be easing. Without it the labels use the target range.
     var axisMin: Double? = nil
     var axisMax: Double? = nil
+    /// Where the live price is drawn, 0 at the bottom and 1 at the top.
+    var tagFraction: Double? = nil
     /// Optional memo for the axes computation.
     var cache: AxisCache? = nil
 
     nonisolated static func == (a: AxisLabels, b: AxisLabels) -> Bool {
         guard a.lineValues == b.lineValues && a.series == b.series && a.viewport == b.viewport
                 && a.size == b.size && a.showsPrice == b.showsPrice && a.showsTime == b.showsTime
-                && a.gutter == b.gutter && a.axisMin == b.axisMin && a.axisMax == b.axisMax else { return false }
+                && a.gutter == b.gutter && a.axisMin == b.axisMin && a.axisMax == b.axisMax && a.tagY == b.tagY else { return false }
         if a.candleBuffer != nil || b.candleBuffer != nil {
             return a.candleBuffer === b.candleBuffer && a.candleVersion == b.candleVersion
         }
         return a.candles == b.candles
+    }
+
+    /// In whole points, so most price changes leave the labels alone.
+    nonisolated private var tagY: CGFloat? { tagFraction.map { (size.height * (1 - $0)).rounded() } }
+
+    /// The prices to label: not at the edges, and not behind the live price.
+    var shownPrices: [GridTicks.PriceTick] { axes.map(shownPrices) ?? [] }
+
+    private func shownPrices(_ axes: GridAxes) -> [GridTicks.PriceTick] {
+        let bottom: CGFloat = showsTime && axes.time != nil && gutter.height == 0 ? 24 : 8
+        return axes.price.ticks.filter { tick in
+            let y = size.height * (1 - axes.yFraction(tick.value))
+            if let tagY, abs(y - tagY) < 16 { return false }
+            return y > 8 && y < size.height - bottom
+        }
     }
 
     private var axes: GridAxes? {
@@ -471,23 +489,19 @@ struct AxisLabels: View, Equatable {
 
     var body: some View {
         if let axes {
-            let showsTime = showsTime && axes.time != nil
             ZStack(alignment: .topLeading) {
                 if showsPrice {
-                    ForEach(axes.price.ticks, id: \.value) { tick in
-                        let y = size.height * (1 - axes.yFraction(tick.value))
-                        if y > 8 && y < size.height - (showsTime && gutter.height == 0 ? 24 : 8) {
-                            Text(axes.price.label(tick.value))
-                                .fixedSize()
-                                .frame(width: 90, alignment: .trailing)
-                                .position(x: size.width + gutter.width - 51, y: y - 1)
-                        }
+                    ForEach(shownPrices(axes), id: \.value) { tick in
+                        Text(axes.price.label(tick.value))
+                            .fixedSize()
+                            .frame(width: 90, alignment: .trailing)
+                            .position(x: size.width + gutter.width - 51, y: size.height * (1 - axes.yFraction(tick.value)) - 1)
                     }
                 }
                 if showsTime, let time = axes.time {
                     ForEach(time.ticks, id: \.date) { tick in
                         let x = size.width * axes.xFraction(tick.index)
-                        if x > 36 && x < size.width - (gutter.width > 0 ? 24 : 60) {
+                        if x > (gutter.width > 0 ? 24 : 36) && x < size.width - (gutter.width > 0 ? 24 : 60) {
                             Text(tick.label)
                                 .fontWeight(tick.isMajor ? .semibold : .regular)
                                 .fixedSize()
