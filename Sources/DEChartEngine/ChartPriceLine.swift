@@ -84,7 +84,11 @@ struct PriceLinesOverlay: View {
     let lineValues: [Double]?
     let series: ChartSeries
     let viewport: ChartViewport
+    /// The chart without the labels beside it.
     let size: CGSize
+    /// Space for the labels beside the chart.
+    var gutter: CGSize = .zero
+    var style = ChartStyle()
     let showsPriceLabels: Bool
     let liveState: ChartLiveState
     /// Chart background, used to fill left tags and to hide grey axis labels under pills.
@@ -93,7 +97,6 @@ struct PriceLinesOverlay: View {
     var showsLivePriceLabel: Bool = true
 
     @State private var revision = 0
-    @State private var observer: UUID?
 
     private var sampleCount: Int {
         max(candleBuffer?.count ?? candles.count, lineValues?.count ?? 0)
@@ -158,7 +161,8 @@ struct PriceLinesOverlay: View {
 
     var body: some View {
         let _ = revision
-        Group {
+        ZStack {
+            LiveStateObserver(state: liveState, revision: $revision)
             if !lines.isEmpty, size.width > 0, size.height > 0, let range = resolvedRange() {
                 let positioned = ChartPriceLineLayout.visibleLines(
                     lines,
@@ -170,7 +174,7 @@ struct PriceLinesOverlay: View {
                     let priceAxis = GridTicks.priceAxis(
                         min: range.min,
                         max: range.max,
-                        targetCount: min(max(Int(size.height / 64), 2), 14)
+                        targetCount: GridAxes.priceTickCount(height: size.height)
                     )
                     Canvas { ctx, canvasSize in
                         draw(ctx: &ctx, canvasSize: canvasSize, positioned: positioned, range: range, priceAxis: priceAxis)
@@ -179,15 +183,11 @@ struct PriceLinesOverlay: View {
             }
         }
         .allowsHitTesting(false)
-        .onAppear {
-            guard observer == nil else { return }
-            observer = liveState.addObserver { revision &+= 1 }
-            revision &+= 1
-        }
-        .onDisappear {
-            if let observer { liveState.removeObserver(observer) }
-            observer = nil
-        }
+    }
+
+    private func priceText(_ price: Double, priceAxis: GridTicks.PriceAxis) -> String {
+        let digits = GridTicks.priceDigits(style: style, candle: candleBuffer?.last ?? candles.last, axisDigits: priceAxis.fractionDigits)
+        return ChartCrosshair.formatPrice(price, digits: digits)
     }
 
     private func draw(
@@ -203,7 +203,7 @@ struct PriceLinesOverlay: View {
             return (t, t.measure(in: CGSize(width: 2000, height: 200)))
         }
         func clampY(_ y: CGFloat, half: CGFloat) -> CGFloat {
-            min(max(y, half), max(half, canvasSize.height - half))
+            min(max(y, half), max(half, size.height - half))
         }
 
         // Left tags
@@ -218,7 +218,7 @@ struct PriceLinesOverlay: View {
         let tagPlaced = PriceLineLabelLayout.stack(
             tags.enumerated().map { i, t in .init(id: String(i), anchorY: t.anchorY, height: t.height, price: t.item.line.price) },
             gap: Self.stackGap,
-            bounds: 0...canvasSize.height
+            bounds: 0...size.height
         )
         // Keyed by the tag's index in tags.
         var tagCenter: [Int: CGFloat] = [:]
@@ -263,7 +263,7 @@ struct PriceLinesOverlay: View {
         var pills: [PillBox] = []
         if showsPriceLabels {
             for item in positioned where item.line.showsPricePill {
-                let text = item.line.priceLabel ?? priceAxis.label(item.line.price)
+                let text = item.line.priceLabel ?? priceText(item.line.price, priceAxis: priceAxis)
                 guard !text.isEmpty else { continue }
                 let (_, ts) = resolvedText(text)
                 var box = PillBox(item: item, text: text, textSize: ts, anchorY: 0)
@@ -279,7 +279,7 @@ struct PriceLinesOverlay: View {
             let liveText = ctx.resolve(Text(liveState.text).font(.caption.monospacedDigit().weight(.semibold)))
             let ls = liveText.measure(in: CGSize(width: 2000, height: 200))
             let h = ls.height + 2
-            let y = canvasSize.height * (1 - snap.yFraction)
+            let y = size.height * (1 - snap.yFraction)
             if y.isFinite {
                 liveObstacle = PriceLineLabelLayout.Obstacle(centerY: y, height: h)
                 let w = max(ls.width + 10, 0)
@@ -290,7 +290,7 @@ struct PriceLinesOverlay: View {
             pills.enumerated().map { i, p in .init(id: String(i), anchorY: p.anchorY, height: p.height, price: p.item.line.price) },
             obstacles: liveObstacle.map { [$0] } ?? [],
             gap: Self.stackGap,
-            bounds: 0...canvasSize.height
+            bounds: 0...size.height
         )
         // placeAvoiding returns one placement per input, in input order, so zip by position.
         var pillCenter: [Int: CGFloat] = [:]
@@ -312,13 +312,13 @@ struct PriceLinesOverlay: View {
             let gh = grey.measure(in: CGSize(width: 200, height: 200)).height
             for tick in priceAxis.ticks {
                 guard let frac = ChartPriceLineLayout.yFraction(for: tick.value, min: range.min, max: range.max) else { continue }
-                let y = canvasSize.height * (1 - frac)
-                guard y > 8 && y < canvasSize.height - 8 else { continue }
+                let y = size.height * (1 - frac)
+                guard y > 8 && y < size.height - 8 else { continue }
                 let cy = y - 1
                 let top = cy - gh / 2, bottom = cy + gh / 2
                 if pillSpans.contains(where: { bottom > $0.top - 1 && top < $0.bottom + 1 }) {
                     // Cover the grey label with the chart background before lines and pills are drawn.
-                    let cover = CGRect(x: canvasSize.width - 100, y: top - 1, width: 100, height: gh + 2)
+                    let cover = CGRect(x: gutter.width > 0 ? size.width : size.width - 100, y: top - 1, width: max(gutter.width, 100), height: gh + 2)
                     ctx.fill(Path(cover), with: .color(bg))
                 }
             }
@@ -330,7 +330,7 @@ struct PriceLinesOverlay: View {
             let startX = lineStart[index] ?? 0
             var path = Path()
             path.move(to: CGPoint(x: startX, y: y))
-            path.addLine(to: CGPoint(x: canvasSize.width, y: y))
+            path.addLine(to: CGPoint(x: size.width, y: y))
             ctx.stroke(path, with: .color(color(item.line.color)),
                        style: StrokeStyle(lineWidth: max(0.5, item.line.lineWidth), dash: item.line.dashPattern))
         }

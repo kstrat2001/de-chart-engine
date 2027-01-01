@@ -77,7 +77,7 @@ public final class ChartLiveState: @unchecked Sendable {
         public var yFraction = 0.0
         public var price = 0.0
         public var isUp = true
-        /// Decimals that match the price axis labels.
+        /// Decimals of the price: the market's own, and never fewer than the axis labels have.
         public var fractionDigits = 2
         /// The price range the renderer drew this frame (eased), for the axis labels. Nil until the first frame.
         public var axisMin: Double?

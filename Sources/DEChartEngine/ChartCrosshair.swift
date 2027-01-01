@@ -87,20 +87,32 @@ public enum ChartCrosshair {
 
     /// Formats a price using precision derived from the visible price span.
     public static func formatPrice(_ price: Double, span: Double) -> String {
-        guard price.isFinite else { return "—" }
+        formatPrice(price, digits: axisDigits(span: span))
+    }
+
+    /// Formats a price with a market's own decimals.
+    static func formatPrice(_ price: Double, digits: Int) -> String {
+        price.isFinite ? price.formatted(.number.precision(.fractionLength(digits))) : "—"
+    }
+
+    /// Decimals that show a price within `span`.
+    static func axisDigits(span: Double) -> Int {
         let step = span > 0 ? GridTicks.niceStep(span: span, targetCount: 6) : 0.01
-        let digits = min(max(0, Int(-floor(log10(max(step, 1e-12)) + 1e-9))), 8)
-        return price.formatted(.number.precision(.fractionLength(digits)))
+        return min(max(0, Int(-floor(log10(max(step, 1e-12)) + 1e-9))), 8)
     }
 
     /// Formats candle open-to-close delta and percentage change.
     public static func formatChange(open: Double, close: Double, span: Double) -> (delta: String, percent: String, isUp: Bool) {
+        formatChange(open: open, close: close, digits: axisDigits(span: span))
+    }
+
+    static func formatChange(open: Double, close: Double, digits: Int) -> (delta: String, percent: String, isUp: Bool) {
         guard open.isFinite, close.isFinite else { return ("—", "—", true) }
         let diff = close - open
         let isUp = diff >= 0
         let sign = isUp ? "+" : ""
         let pct = open != 0 ? (diff / abs(open)) * 100 : 0
-        let delta = "\(sign)\(formatPrice(diff, span: span))"
+        let delta = "\(sign)\(formatPrice(diff, digits: digits))"
         let percent = String(format: "%@%.2f%%", sign, pct)
         return (delta, percent, isUp)
     }
@@ -114,12 +126,29 @@ public enum ChartCrosshair {
     }
 }
 
+extension ChartCrosshair {
+    /// A candle's time for the bottom axis pill. A daily candle has a date and no time of day.
+    static func formatTime(_ date: Date, candles: [ChartCandle], near index: Int, visibleSpan: TimeInterval = 3600,
+                           timeZone: TimeZone = .current, locale: Locale = .current) -> String {
+        guard candles.indices.contains(index), let interval = GridTicks.sampleInterval(of: candles, near: index),
+              GridTicks.isDaily(candles[index], interval: interval) else {
+            return formatTime(date, visibleSpan: visibleSpan)
+        }
+        var style = Date.FormatStyle.dateTime.year().month(.abbreviated).day()
+        style.timeZone = .gmt
+        style.locale = locale
+        return date.formatted(style)
+    }
+}
+
 /// Observable pointer location held outside `ChartView.body` so hover moves only redraw `CrosshairOverlay`,
 /// never triggering `MetalChartRepresentable` updates or interrupting the 120 Hz Metal render loop.
 @Observable
 @MainActor
 final class CrosshairState {
     var location: CGPoint? = nil
+    /// A finger holds the crosshair, so dragging moves it and not the chart.
+    @ObservationIgnored var isHeld = false
 }
 
 /// Draws dashed crosshair hairlines, price/time axis pills, and the top-left OHLCV readout bar.
@@ -129,7 +158,10 @@ struct CrosshairOverlay: View {
     let lineValues: [Double]?
     let series: ChartSeries
     let viewport: ChartViewport
+    /// The chart without the labels beside it.
     let size: CGSize
+    /// Space for the labels beside the chart.
+    var gutter: CGSize = .zero
     let style: ChartStyle
     let effects: ChartEffects
     let liveState: ChartLiveState
@@ -175,6 +207,11 @@ struct CrosshairOverlay: View {
         }
     }
 
+    private func time(of point: ChartCrosshairPoint) -> String {
+        let span = visibleTimeSpan
+        return readCandles { ChartCrosshair.formatTime(point.candle.time, candles: $0, near: point.candleIndex, visibleSpan: span) }
+    }
+
     private var latestCandle: ChartCandle? {
         if let candleBuffer { return candleBuffer.last }
         return candles.last
@@ -184,12 +221,14 @@ struct CrosshairOverlay: View {
         let active = point
         let range = priceRange
         let span = range.map { $0.max - $0.min } ?? 1
+        let digits = GridTicks.priceDigits(style: style, candle: latestCandle, axisDigits: ChartCrosshair.axisDigits(span: span))
         let lineOpacity = Double(effects.float("crosshair", "opacity"))
 
         ZStack(alignment: .topLeading) {
             if let active {
                 // Crisp dashed vertical + horizontal hairlines
-                Canvas { context, canvasSize in
+                Canvas { context, _ in
+                    let canvasSize = size
                     let x = (active.snappedXFraction * canvasSize.width).rounded() + 0.5
                     let y = ((1 - active.yFraction) * canvasSize.height).rounded() + 0.5
                     var path = Path()
@@ -211,34 +250,35 @@ struct CrosshairOverlay: View {
                 // Right price axis pill
                 if style.showsPriceLabels {
                     let pillY = min(max(size.height * (1 - active.yFraction), 12), max(12, size.height - 12))
-                    Text(ChartCrosshair.formatPrice(active.price, span: span))
+                    Text(ChartCrosshair.formatPrice(active.price, digits: digits))
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Self.pillBackground, in: RoundedRectangle(cornerRadius: 3))
+                        .fixedSize()
                         .frame(width: 90, alignment: .trailing)
-                        .position(x: size.width - 51, y: pillY)
+                        .position(x: size.width + gutter.width - 51, y: pillY)
                 }
 
                 // Bottom time axis pill
                 if style.showsTimeLabels {
                     let rawX = active.snappedXFraction * size.width
                     let pillX = min(max(rawX, 54), max(54, size.width - 54))
-                    Text(ChartCrosshair.formatTime(active.candle.time, visibleSpan: visibleTimeSpan))
+                    Text(time(of: active))
                         .font(.caption.monospacedDigit().weight(.semibold))
                         .foregroundStyle(.white)
                         .fixedSize()
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Self.pillBackground, in: RoundedRectangle(cornerRadius: 3))
-                        .position(x: pillX, y: size.height - 12)
+                        .position(x: pillX, y: gutter.height > 0 ? size.height + gutter.height / 2 : size.height - 12)
                 }
             }
 
             // Top-left OHLCV + Volume readout bar (hovered candle, or latest candle when idle)
             if effects.bool("crosshair", "readout"), let display = active?.candle ?? latestCandle {
-                OHLCVReadoutBar(title: title, candle: display, span: span, up: style.up, down: style.down)
+                OHLCVReadoutBar(title: title, candle: display, digits: digits, up: style.up, down: style.down)
                     .padding(.top, 8)
                     .padding(.leading, 10)
             }
@@ -261,12 +301,12 @@ struct CrosshairOverlay: View {
 private struct OHLCVReadoutBar: View {
     let title: String?
     let candle: ChartCandle
-    let span: Double
+    let digits: Int
     let up: SIMD4<Float>
     let down: SIMD4<Float>
 
     var body: some View {
-        let ch = ChartCrosshair.formatChange(open: candle.open, close: candle.close, span: span)
+        let ch = ChartCrosshair.formatChange(open: candle.open, close: candle.close, digits: digits)
         let c = ch.isUp ? up : down
         let accent = Color(.sRGB, red: Double(c.x), green: Double(c.y), blue: Double(c.z), opacity: 1)
 
@@ -276,10 +316,10 @@ private struct OHLCVReadoutBar: View {
                     .fontWeight(.semibold)
                     .foregroundStyle(.white.opacity(0.92))
             }
-            item("O", ChartCrosshair.formatPrice(candle.open, span: span), accent)
-            item("H", ChartCrosshair.formatPrice(candle.high, span: span), accent)
-            item("L", ChartCrosshair.formatPrice(candle.low, span: span), accent)
-            item("C", ChartCrosshair.formatPrice(candle.close, span: span), accent)
+            item("O", ChartCrosshair.formatPrice(candle.open, digits: digits), accent)
+            item("H", ChartCrosshair.formatPrice(candle.high, digits: digits), accent)
+            item("L", ChartCrosshair.formatPrice(candle.low, digits: digits), accent)
+            item("C", ChartCrosshair.formatPrice(candle.close, digits: digits), accent)
             Text("\(ch.delta) (\(ch.percent))")
                 .foregroundStyle(accent)
             item("Vol", ChartCrosshair.formatVolume(candle.volume), .white.opacity(0.82))

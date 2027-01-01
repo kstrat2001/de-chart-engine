@@ -73,6 +73,14 @@ public struct VolumeStyle: Sendable, Equatable {
     }
 }
 
+/// Where `ChartView` puts its price and time labels.
+public enum ChartAxisPlacement: Sendable, Equatable {
+    /// Over the chart, which then fills the whole view.
+    case overlay
+    /// Beside the chart, so they never cover a candle. Labels of price lines still start over the chart.
+    case outside
+}
+
 public struct ChartStyle: Sendable, Equatable {
     public var background: SIMD4<Double> = [0.05, 0.06, 0.08, 1]
     public var up: SIMD4<Float> = [0.15, 0.80, 0.55, 1]
@@ -85,6 +93,9 @@ public struct ChartStyle: Sendable, Equatable {
     public var showsPriceLabels = true
     /// Shows the time labels along the bottom edge of `ChartView` when the grid is on.
     public var showsTimeLabels = true
+    public var axisPlacement = ChartAxisPlacement.overlay
+    /// Decimals of the market's prices, for the live price, the crosshair and price lines. `nil` takes them from the newest candle.
+    public var priceFractionDigits: Int?
     /// Shows the interactive crosshair and OHLCV readout in `ChartView` when the "crosshair" effect is enabled.
     public var showsCrosshair = true
     /// Bottom volume histogram appearance.

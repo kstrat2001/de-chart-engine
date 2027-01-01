@@ -19,11 +19,12 @@ public struct ChartView: View {
     private let onRendererReady: (@MainActor @Sendable (ChartShaderDiagnostics) -> Void)?
     @State private var internalViewport = ChartViewport()
     // Each gesture keeps its own anchor, so ending one while the other is still active doesn't re-anchor it.
-    @State private var dragStart: ChartViewport?
+    @State private var dragStart: (viewport: ChartViewport, x: CGFloat)?
     @State private var magnifyStart: ChartViewport?
     @State private var priceScaleAnchor: (min: Double, max: Double)?
     @State private var liveState = ChartLiveState()
     @State private var crosshairState = CrosshairState()
+    @Environment(\.dynamicTypeSize) private var typeSize
     private let externalViewport: Binding<ChartViewport>?
     private var shaders: [ChartShader] = []
     private var onShaderStatusChange: (@MainActor ([ChartShaderStatus]) -> Void)?
@@ -144,15 +145,24 @@ public struct ChartView: View {
 
     public var body: some View {
         GeometryReader { geo in
+            let showsTime = style.showsTimeLabels && effects.isEnabled("grid")
+            let layout = ChartLayout(size: geo.size, style: style, showsTime: showsTime, priceTexts: priceTexts(height: geo.size.height), typeSize: typeSize)
+            let plot = layout.plot, gutter = layout.gutter
             MetalChartRepresentable(content: content, viewport: viewportBinding, count: sampleCount)
+                .frame(width: plot.width, height: plot.height)
+                .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
+                .background(style.axisPlacement == .outside ? style.backgroundColor : .clear)
+                .contentShape(Rectangle())
                 .gesture(
-                    DragGesture(minimumDistance: 2)
+                    DragGesture(minimumDistance: Self.panDistance)
                         .onChanged { value in
-                            let start = dragStart ?? viewport
+                            guard !crosshairState.isHeld else { return dragStart = nil }
+                            // From where the pan began, so the chart doesn't jump by the distance that started it.
+                            let start = dragStart ?? (viewport, value.translation.width)
                             dragStart = start
-                            var vp = start
-                            let width = max(geo.size.width, 1)
-                            vp.pan(byCandles: value.translation.width / width * vp.visibleCount, candleCount: sampleCount)
+                            var vp = start.viewport
+                            let width = max(plot.width, 1)
+                            vp.pan(byCandles: (value.translation.width - start.x) / width * vp.visibleCount, candleCount: sampleCount)
                             viewport = vp
                         }
                         .onEnded { _ in dragStart = nil }
@@ -160,6 +170,7 @@ public struct ChartView: View {
                 .simultaneousGesture(
                     MagnifyGesture()
                         .onChanged { value in
+                            guard !crosshairState.isHeld else { return magnifyStart = nil }
                             let start = magnifyStart ?? viewport
                             magnifyStart = start
                             var vp = start
@@ -177,14 +188,14 @@ public struct ChartView: View {
                         // Follows the render thread's eased price range, redrawing only when its snapshot changes,
                         // so labels move with the grid and an idle chart does no per-frame work.
                         LiveAxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
-                                       lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                                       lineValues: lineValues, series: series, viewport: viewport, size: plot, gutter: gutter,
                                        showsPrice: style.showsPriceLabels,
-                                       showsTime: style.showsTimeLabels && effects.isEnabled("grid"), liveState: liveState)
+                                       showsTime: showsTime, liveState: liveState)
                     } else {
                         AxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
-                                   lineValues: lineValues, series: series, viewport: viewport, size: geo.size,
+                                   lineValues: lineValues, series: series, viewport: viewport, size: plot, gutter: gutter,
                                    showsPrice: style.showsPriceLabels,
-                                   showsTime: style.showsTimeLabels && effects.isEnabled("grid"))
+                                   showsTime: showsTime)
                             .equatable()
                     }
                 }
@@ -197,7 +208,9 @@ public struct ChartView: View {
                             lineValues: lineValues,
                             series: series,
                             viewport: viewport,
-                            size: geo.size,
+                            size: plot,
+                            gutter: gutter,
+                            style: style,
                             showsPriceLabels: style.showsPriceLabels,
                             liveState: liveState,
                             background: style.background,
@@ -207,14 +220,14 @@ public struct ChartView: View {
                 }
                 .overlay {
                     if effects.isEnabled("live") && effects.bool("live", "label") {
-                        LastPriceLabel(state: liveState, size: geo.size, up: style.up, down: style.down)
+                        LastPriceLabel(state: liveState, size: plot, gutter: gutter, up: style.up, down: style.down)
                     }
                 }
                 .overlay {
                     if style.showsCrosshair && effects.isEnabled("crosshair") {
                         CrosshairOverlay(
                             candles: candles, candleBuffer: candleBuffer, lineValues: lineValues, series: series,
-                            viewport: viewport, size: geo.size, style: style, effects: effects,
+                            viewport: viewport, size: plot, gutter: gutter, style: style, effects: effects,
                             liveState: liveState, crosshairState: crosshairState,
                             title: title, onCrosshairChange: onCrosshairChange
                         )
@@ -224,7 +237,7 @@ public struct ChartView: View {
                     if let orderBookHistory, effects.isEnabled("heatmap") {
                         OrderBookReadout(
                             history: orderBookHistory, candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion, sampleCount: sampleCount,
-                            viewport: viewport, size: geo.size, effects: effects,
+                            viewport: viewport, size: plot, effects: effects,
                             showsPointer: style.showsCrosshair && effects.isEnabled("crosshair") && effects.bool("crosshair", "readout"),
                             liveState: liveState, crosshairState: crosshairState
                         )
@@ -233,7 +246,7 @@ public struct ChartView: View {
                 .overlay(alignment: .trailing) {
                     if style.showsPriceLabels {
                         Color.clear
-                            .frame(width: 64)
+                            .frame(width: gutter.width > 0 ? max(gutter.width, 44) : 64)
                             .contentShape(Rectangle())
                             .highPriorityGesture(
                                 DragGesture(minimumDistance: 2)
@@ -264,18 +277,7 @@ public struct ChartView: View {
                     }
                 }
                 #if os(iOS)
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.25)
-                        .sequenced(before: DragGesture(minimumDistance: 0))
-                        .onChanged { value in
-                            if case .second(true, let drag) = value, let drag {
-                                crosshairState.location = drag.location
-                            }
-                        }
-                        .onEnded { _ in
-                            crosshairState.location = nil
-                        }
-                )
+                .gesture(CrosshairHold(state: crosshairState, isEnabled: style.showsCrosshair && effects.isEnabled("crosshair")))
                 #endif
         }
         .onChange(of: viewport.lostItsCandles, initial: true) { _, lost in if lost { viewport = viewport } }
@@ -286,6 +288,24 @@ public struct ChartView: View {
                      lineValues: lineValues, series: series, effects: effects, style: style, liveState: liveState, orderBook: orderBookHistory,
                      onFirstFramePresented: onFirstFramePresented, onRendererReady: onRendererReady,
                      shaders: shaders, onShaderStatusChange: onShaderStatusChange)
+    }
+
+    #if os(iOS)
+    private static let panDistance = CrosshairHold.slop
+    #else
+    private static let panDistance: CGFloat = 2
+    #endif
+
+    /// The live price and the ends of the price axis, as their labels write them.
+    private func priceTexts(height: CGFloat) -> [String] {
+        let latest = candleBuffer?.last ?? candles.last
+        let range = currentPriceRange()
+        let step = range.map { GridTicks.niceStep(span: $0.max - $0.min, targetCount: GridAxes.priceTickCount(height: height)) } ?? 1
+        let axisDigits = max(0, Int(-floor(log10(step) + 1e-9)))
+        let digits = GridTicks.priceDigits(style: style, candle: lineValues == nil ? latest : nil, axisDigits: axisDigits)
+        var texts = [range?.min, range?.max].compactMap { $0.map { ChartCrosshair.formatPrice($0, digits: axisDigits) } }
+        if let price = lineValues?.last ?? latest?.close { texts.append(ChartCrosshair.formatPrice(price, digits: digits)) }
+        return texts
     }
 
     private func currentPriceRange() -> (min: Double, max: Double)? {
@@ -324,27 +344,20 @@ struct LiveAxisLabels: View {
     let series: ChartSeries
     let viewport: ChartViewport
     let size: CGSize
+    var gutter: CGSize = .zero
     let showsPrice: Bool
     let showsTime: Bool
     let liveState: ChartLiveState
     @State private var revision = 0
-    @State private var observer: UUID?
     @State private var cache = AxisCache()
 
     var body: some View {
         let _ = revision
+        let drawn = liveState.snapshot
         AxisLabels(candles: candles, candleBuffer: candleBuffer, candleVersion: candleVersion,
-                   lineValues: lineValues, series: series, viewport: viewport, size: size,
-                   showsPrice: showsPrice, showsTime: showsTime, liveState: liveState, cache: cache)
-            .onAppear {
-                guard observer == nil else { return }
-                observer = liveState.addObserver { revision &+= 1 }
-                revision &+= 1 // pick up changes made before this view started observing
-            }
-            .onDisappear {
-                if let observer { liveState.removeObserver(observer) }
-                observer = nil
-            }
+                   lineValues: lineValues, series: series, viewport: viewport, size: size, gutter: gutter,
+                   showsPrice: showsPrice, showsTime: showsTime, axisMin: drawn.axisMin, axisMax: drawn.axisMax, cache: cache)
+            .background(LiveStateObserver(state: liveState, revision: $revision))
     }
 }
 
@@ -411,16 +424,19 @@ struct AxisLabels: View, Equatable {
     let series: ChartSeries
     let viewport: ChartViewport
     let size: CGSize
+    var gutter: CGSize = .zero
     let showsPrice: Bool
     let showsTime: Bool
-    /// When set, the labels use the price range the renderer drew (which may still be easing) instead of the target range.
-    var liveState: ChartLiveState? = nil
+    /// The price range the renderer drew, which may still be easing. Without it the labels use the target range.
+    var axisMin: Double? = nil
+    var axisMax: Double? = nil
     /// Optional memo for the axes computation.
     var cache: AxisCache? = nil
 
     nonisolated static func == (a: AxisLabels, b: AxisLabels) -> Bool {
         guard a.lineValues == b.lineValues && a.series == b.series && a.viewport == b.viewport
-                && a.size == b.size && a.showsPrice == b.showsPrice && a.showsTime == b.showsTime else { return false }
+                && a.size == b.size && a.showsPrice == b.showsPrice && a.showsTime == b.showsTime
+                && a.gutter == b.gutter && a.axisMin == b.axisMin && a.axisMax == b.axisMax else { return false }
         if a.candleBuffer != nil || b.candleBuffer != nil {
             return a.candleBuffer === b.candleBuffer && a.candleVersion == b.candleVersion
         }
@@ -429,8 +445,9 @@ struct AxisLabels: View, Equatable {
 
     private var axes: GridAxes? {
         let count = Swift.max(candleBuffer?.count ?? candles.count, lineValues?.count ?? 0)
+        guard count > 0 else { return nil } // the drawn range is still the one of the market before
         let (lo, hi) = viewport.visibleRange(candleCount: count)
-        if let liveState, let min = liveState.snapshot.axisMin, let max = liveState.snapshot.axisMax {
+        if let min = axisMin, let max = axisMax {
             if let cache {
                 return cache.axes(range: (min, max), candles: candles, candleBuffer: candleBuffer,
                                   candleVersion: candleVersion, lineValues: lineValues, series: series,
@@ -459,21 +476,22 @@ struct AxisLabels: View, Equatable {
                 if showsPrice {
                     ForEach(axes.price.ticks, id: \.value) { tick in
                         let y = size.height * (1 - axes.yFraction(tick.value))
-                        if y > 8 && y < size.height - (showsTime ? 24 : 8) {
+                        if y > 8 && y < size.height - (showsTime && gutter.height == 0 ? 24 : 8) {
                             Text(axes.price.label(tick.value))
+                                .fixedSize()
                                 .frame(width: 90, alignment: .trailing)
-                                .position(x: size.width - 51, y: y - 1)
+                                .position(x: size.width + gutter.width - 51, y: y - 1)
                         }
                     }
                 }
                 if showsTime, let time = axes.time {
                     ForEach(time.ticks, id: \.date) { tick in
                         let x = size.width * axes.xFraction(tick.index)
-                        if x > 36 && x < size.width - 60 {
+                        if x > 36 && x < size.width - (gutter.width > 0 ? 24 : 60) {
                             Text(tick.label)
                                 .fontWeight(tick.isMajor ? .semibold : .regular)
                                 .fixedSize()
-                                .position(x: x, y: size.height - 11)
+                                .position(x: x, y: gutter.height > 0 ? size.height + gutter.height / 2 : size.height - 11)
                         }
                     }
                 }
@@ -491,16 +509,17 @@ struct AxisLabels: View, Equatable {
 struct LastPriceLabel: View {
     let state: ChartLiveState
     let size: CGSize
+    var gutter: CGSize = .zero
     let up: SIMD4<Float>
     let down: SIMD4<Float>
 
     @State private var revision = 0
-    @State private var observer: UUID?
 
     var body: some View {
         // Redraws only when the render thread's snapshot changes, so an idle chart does no per-frame work.
         let _ = revision
-        Group {
+        ZStack {
+            LiveStateObserver(state: state, revision: $revision)
             let s = state.snapshot
             if s.isVisible {
                 let c = s.isUp ? up : down
@@ -513,19 +532,10 @@ struct LastPriceLabel: View {
                     .background(Color(.sRGB, red: Double(c.x), green: Double(c.y), blue: Double(c.z), opacity: 0.9),
                                 in: RoundedRectangle(cornerRadius: 3))
                     .frame(width: 90, alignment: .trailing)
-                    .position(x: size.width - 51, y: size.height * (1 - s.yFraction))
+                    .position(x: size.width + gutter.width - 51, y: size.height * (1 - s.yFraction))
             }
         }
         .allowsHitTesting(false)
-        .onAppear {
-            guard observer == nil else { return }
-            observer = state.addObserver { revision &+= 1 }
-            revision &+= 1 // pick up changes made before this view started observing
-        }
-        .onDisappear {
-            if let observer { state.removeObserver(observer) }
-            observer = nil
-        }
     }
 }
 

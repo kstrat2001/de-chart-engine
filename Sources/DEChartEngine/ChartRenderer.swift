@@ -1212,7 +1212,8 @@ final class ChartRenderCore: @unchecked Sendable {
                 let target = candles.last?.close ?? value
                 let step = GridTicks.niceStep(span: shownRange.max - shownRange.min, targetCount: min(max(Int(Double(size.height) / Double(scale) / 64), 2), 14))
                 labelState = .init(isVisible: true, yFraction: fraction, price: state.lineValues == nil ? target : value, isUp: lastIsUp,
-                                   fractionDigits: max(0, Int(-floor(log10(step) + 1e-9))))
+                                   fractionDigits: GridTicks.priceDigits(style: style, candle: state.lineValues == nil ? candles.last : nil,
+                                                                         axisDigits: Int(-floor(log10(step) + 1e-9))))
             }
         }
         labelState.axisMin = shownRange.min
