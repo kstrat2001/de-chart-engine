@@ -182,6 +182,16 @@ import Testing
         }
     }
 
+    /// The axis writes 24 hours. "07:38" for the evening would name another candle.
+    @Test func crosshairTimeMatchesTheAxis() throws {
+        let evening = try #require(Calendar.current.date(from: DateComponents(year: 2025, month: 1, day: 15, hour: 19, minute: 38)))
+        for span in [3600.0, 864_000.0] {
+            let text = ChartCrosshair.formatTime(evening, visibleSpan: span)
+            #expect(text.hasSuffix("19:38"), "\(text)")
+            #expect(text.contains("2025") == (span > 86_400), "\(text)")
+        }
+    }
+
     // MARK: Space for the labels
 
     @Test func labelsOutsideThePlot() async throws {

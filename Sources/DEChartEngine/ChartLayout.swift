@@ -72,9 +72,10 @@ struct LiveStateObserver: View {
 }
 
 #if os(iOS)
-/// Scrolls with one finger. A drag gesture would also follow the two fingers of a pinch, and undo its zoom.
+/// A drag with one finger. A drag gesture would also follow the two fingers of a pinch, and undo its zoom.
 struct OneFingerPan: UIGestureRecognizerRepresentable {
-    let onChanged: (CGFloat) -> Void
+    /// Where the finger went down, and how far it moved since.
+    let onChanged: (CGPoint, CGSize) -> Void
     let onEnded: () -> Void
 
     func makeCoordinator(converter: CoordinateSpaceConverter) -> SimultaneousGestures { SimultaneousGestures() }
@@ -88,7 +89,9 @@ struct OneFingerPan: UIGestureRecognizerRepresentable {
 
     func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
         switch recognizer.state {
-        case .began, .changed: onChanged(recognizer.translation(in: recognizer.view).x)
+        case .began, .changed:
+            let moved = recognizer.translation(in: recognizer.view), now = context.converter.localLocation
+            onChanged(CGPoint(x: now.x - moved.x, y: now.y - moved.y), CGSize(width: moved.x, height: moved.y))
         default: onEnded()
         }
     }

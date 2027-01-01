@@ -119,10 +119,10 @@ public enum ChartCrosshair {
 
     /// Formats a candle timestamp for the bottom axis pill.
     public static func formatTime(_ date: Date, visibleSpan: TimeInterval = 3600) -> String {
-        if visibleSpan < 86_400 * 3 {
-            return date.formatted(.dateTime.month(.abbreviated).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
-        }
-        return date.formatted(.dateTime.year().month(.abbreviated).day().hour(.twoDigits(amPM: .omitted)).minute(.twoDigits))
+        let day = Date.FormatStyle.dateTime.month(.abbreviated).day()
+        let time = Calendar.current.dateComponents([.hour, .minute], from: date)
+        // 24 hours in every region, as on the axis.
+        return date.formatted(visibleSpan < 86_400 * 3 ? day : day.year()) + String(format: ", %02d:%02d", time.hour ?? 0, time.minute ?? 0)
     }
 }
 

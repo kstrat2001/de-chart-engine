@@ -148,32 +148,12 @@ public struct ChartView: View {
             let showsTime = style.showsTimeLabels && effects.isEnabled("grid")
             let layout = ChartLayout(size: geo.size, style: style, showsTime: showsTime, priceTexts: priceTexts(height: geo.size.height), typeSize: typeSize)
             let plot = layout.plot, gutter = layout.gutter
+            let priceStripWidth: CGFloat = !style.showsPriceLabels ? 0 : gutter.width > 0 ? max(gutter.width, 44) : 64
             MetalChartRepresentable(content: content, viewport: viewportBinding, count: sampleCount)
                 .frame(width: plot.width, height: plot.height)
                 .frame(width: geo.size.width, height: geo.size.height, alignment: .topLeading)
                 .background(style.axisPlacement == .outside ? style.backgroundColor : .clear)
                 .contentShape(Rectangle())
-                #if os(iOS)
-                .gesture(OneFingerPan { pan(by: $0, width: plot.width) } onEnded: { dragStart = nil })
-                #else
-                .gesture(
-                    DragGesture(minimumDistance: 2)
-                        .onChanged { pan(by: $0.translation.width, width: plot.width) }
-                        .onEnded { _ in dragStart = nil }
-                )
-                #endif
-                .simultaneousGesture(
-                    MagnifyGesture()
-                        .onChanged { value in
-                            guard !crosshairState.isHeld else { return magnifyStart = nil }
-                            let start = magnifyStart ?? viewport
-                            magnifyStart = start
-                            var vp = start
-                            vp.zoom(by: value.magnification)
-                            viewport = vp
-                        }
-                        .onEnded { _ in magnifyStart = nil }
-                )
                 .onTapGesture(count: 2) {
                     resetToLive()
                 }
@@ -241,21 +221,8 @@ public struct ChartView: View {
                 .overlay(alignment: .trailing) {
                     if style.showsPriceLabels {
                         Color.clear
-                            .frame(width: gutter.width > 0 ? max(gutter.width, 44) : 64)
+                            .frame(width: priceStripWidth)
                             .contentShape(Rectangle())
-                            .highPriorityGesture(
-                                DragGesture(minimumDistance: 2)
-                                    .onChanged { value in
-                                        let anchor = priceScaleAnchor ?? currentPriceRange()
-                                        guard let anchor else { return }
-                                        priceScaleAnchor = anchor
-                                        var vp = viewport
-                                        let factor = exp(Double(value.translation.height) * 0.006)
-                                        vp.scalePriceAxis(by: factor, around: anchor)
-                                        viewport = vp
-                                    }
-                                    .onEnded { _ in priceScaleAnchor = nil }
-                            )
                             .onTapGesture(count: 2) {
                                 var vp = viewport
                                 vp.resetPriceScale()
@@ -263,6 +230,28 @@ public struct ChartView: View {
                             }
                     }
                 }
+                // Around everything, so a pinch also counts with one finger on the prices.
+                #if os(iOS)
+                .gesture(OneFingerPan { drag(from: $0, by: $1, plot: plot, pricesFrom: geo.size.width - priceStripWidth) } onEnded: { endDrag() })
+                #else
+                .gesture(
+                    DragGesture(minimumDistance: 2)
+                        .onChanged { drag(from: $0.startLocation, by: $0.translation, plot: plot, pricesFrom: geo.size.width - priceStripWidth) }
+                        .onEnded { _ in endDrag() }
+                )
+                #endif
+                .simultaneousGesture(
+                    MagnifyGesture()
+                        .onChanged { value in
+                            guard !crosshairState.isHeld else { return magnifyStart = nil }
+                            let start = magnifyStart ?? viewport
+                            magnifyStart = start
+                            var vp = start
+                            vp.zoom(by: value.magnification)
+                            viewport = vp
+                        }
+                        .onEnded { _ in magnifyStart = nil }
+                )
                 .onContinuousHover { phase in
                     switch phase {
                     case .active(let location):
@@ -285,14 +274,27 @@ public struct ChartView: View {
                      shaders: shaders, onShaderStatusChange: onShaderStatusChange)
     }
 
-    private func pan(by x: CGFloat, width: CGFloat) {
-        guard !crosshairState.isHeld, magnifyStart == nil else { return dragStart = nil }
-        // From where the pan began, so the chart doesn't jump by the distance that started it.
-        let start = dragStart ?? (viewport, x)
-        dragStart = start
-        var vp = start.viewport
-        vp.pan(byCandles: (x - start.x) / max(width, 1) * vp.visibleCount, candleCount: sampleCount)
+    /// Scrolls the chart, or stretches the prices if it began on them.
+    private func drag(from start: CGPoint, by translation: CGSize, plot: CGSize, pricesFrom: CGFloat) {
+        guard !crosshairState.isHeld, magnifyStart == nil else { return endDrag() }
+        var vp = viewport
+        if priceScaleAnchor != nil || dragStart == nil && start.x > pricesFrom {
+            guard let anchor = priceScaleAnchor ?? currentPriceRange() else { return }
+            priceScaleAnchor = anchor
+            vp.scalePriceAxis(by: exp(Double(translation.height) * 0.006), around: anchor)
+        } else {
+            // From where the drag was noticed, so the chart doesn't jump by the distance before that.
+            let from = dragStart ?? (viewport, translation.width)
+            dragStart = from
+            vp = from.viewport
+            vp.pan(byCandles: (translation.width - from.x) / max(plot.width, 1) * vp.visibleCount, candleCount: sampleCount)
+        }
         viewport = vp
+    }
+
+    private func endDrag() {
+        dragStart = nil
+        priceScaleAnchor = nil
     }
 
     /// The live price and the ends of the price axis, as their labels write them.
