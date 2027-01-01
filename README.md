@@ -62,7 +62,7 @@ DEChartEngine is distributed with Swift Package Manager.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/kstrat2001/de-chart-engine", from: "0.2.0"),
+    .package(url: "https://github.com/kstrat2001/de-chart-engine", from: "0.2.1"),
 ],
 targets: [
     .target(
@@ -275,7 +275,7 @@ Update the last candle in place (same open time) and the chart eases to it inste
 
 The grid is the `grid` effect, on by default and drawn beneath the series. Horizontal lines sit at round prices and vertical lines at time boundaries that suit the zoom (15 minutes, hourly, daily and so on). Hour, day, or month boundaries are emphasized by `majorBoost`. Both adapt as you pan and zoom. Lines are whole-pixel rectangles, so they stay crisp at any scale.
 
-`ChartView` labels the right edge (prices) and the bottom edge (times) from the same ticks. Turn the labels off with `ChartStyle.showsPriceLabels` and `showsTimeLabels`, and the grid with `effects.setEnabled(false, "grid")`. To place your own labels, use `GridAxes.make(candles:lineValues:series:viewport:size:)`, or the pure functions `GridTicks.priceAxis` and `GridTicks.timeAxis`.
+`ChartView` labels the right edge (prices) and the bottom edge (times) from the same ticks. Turn the labels off with `ChartStyle.showsPriceLabels` and `showsTimeLabels`, and the grid with `effects.setEnabled(false, "grid")`. They lie over the chart; with `style.axisPlacement = .outside` they stand beside it and never cover a candle. The live price, the crosshair and price lines use the decimals of the newest candle, or the ones you set in `style.priceFractionDigits`. If your app shows something at the top left of the chart, set `style.tagTopInset` to its height, and the tags of price lines stay below it. To place your own labels, use `GridAxes.make(candles:lineValues:series:viewport:size:)`, or the pure functions `GridTicks.priceAxis` and `GridTicks.timeAxis`.
 
 ### Presets
 

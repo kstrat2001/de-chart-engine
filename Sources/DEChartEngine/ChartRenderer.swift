@@ -1021,6 +1021,8 @@ final class ChartRenderCore: @unchecked Sendable {
         let showCandles = series.contains(.candles) && !candles.isEmpty
         let showLine = series.contains(.line) && line.count >= 2
         let count = max(candles.count, line.count)
+        // Nothing to draw, so the price of the data before must go too.
+        if count == 0 { state.liveState?.set(ChartLiveState.Snapshot()) }
         let (lo, hi) = state.viewport.visibleRange(candleCount: count)
         let first = max(0, Int(lo.rounded(.down)))
         let last = Int(hi.rounded(.up))
@@ -1212,7 +1214,8 @@ final class ChartRenderCore: @unchecked Sendable {
                 let target = candles.last?.close ?? value
                 let step = GridTicks.niceStep(span: shownRange.max - shownRange.min, targetCount: min(max(Int(Double(size.height) / Double(scale) / 64), 2), 14))
                 labelState = .init(isVisible: true, yFraction: fraction, price: state.lineValues == nil ? target : value, isUp: lastIsUp,
-                                   fractionDigits: max(0, Int(-floor(log10(step) + 1e-9))))
+                                   fractionDigits: GridTicks.priceDigits(style: style, candle: state.lineValues == nil ? candles.last : nil,
+                                                                         axisDigits: Int(-floor(log10(step) + 1e-9))))
             }
         }
         labelState.axisMin = shownRange.min

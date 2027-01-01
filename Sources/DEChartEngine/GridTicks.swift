@@ -52,6 +52,29 @@ public enum GridTicks {
         return PriceAxis(step: step, fractionDigits: digits, ticks: ticks)
     }
 
+    /// The decimals needed to write `value` in full, or `nil` if 8 are not enough (a computed value).
+    public static func decimals(of value: Double) -> Int? {
+        guard value.isFinite else { return nil }
+        var scaled = abs(value)
+        for digits in 0...8 {
+            if abs(scaled - scaled.rounded()) <= Swift.max(1e-6, scaled.ulp * 4) { return digits }
+            scaled = abs(value) * pow(10, Double(digits + 1))
+        }
+        return nil
+    }
+
+    /// Decimals for a market's prices: as set in the style, else what the newest candle needs, and never fewer than the axis.
+    static func priceDigits(style: ChartStyle, candle: ChartCandle?, axisDigits: Int) -> Int {
+        let own = style.priceFractionDigits ?? candle.flatMap { c in
+            [c.open, c.high, c.low, c.close].reduce(0 as Int?) { most, price in
+                guard let most, let digits = decimals(of: price) else { return nil }
+                return Swift.max(most, digits)
+            }
+        }
+        // The formatter's own limit is far higher, but nobody can read that.
+        return Swift.min(Swift.max(own ?? 0, axisDigits, 0), 20)
+    }
+
     // MARK: Time
 
     public struct TimeTick: Sendable, Equatable {
@@ -68,10 +91,18 @@ public enum GridTicks {
         public var ticks: [TimeTick]
     }
 
-    /// Candidate steps: seconds, minutes, hours, days, weeks.
+    /// Candidate steps: seconds, minutes, hours, days, one and two weeks.
     public static let timeSteps: [TimeInterval] = [
-        1, 5, 15, 30, 60, 300, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400, 172_800, 604_800,
+        1, 5, 15, 30, 60, 300, 900, 1800, 3600, 7200, 14400, 21600, 43200, 86400, 172_800, 604_800, 1_209_600,
     ]
+
+    /// Candidate steps beyond two weeks, in calendar months.
+    public static let monthSteps = [1, 3, 6, 12, 24, 60, 120]
+
+    /// Daily candles start at midnight UTC. In local time they would get the date before or a start in the middle of the day.
+    static func isDaily(_ candle: ChartCandle, interval: TimeInterval) -> Bool {
+        interval >= 86400 && candle.time.timeIntervalSince1970.truncatingRemainder(dividingBy: 86400) == 0
+    }
 
     /// Median spacing between candles around `index`, in seconds. `nil` when it can't be determined.
     public static func sampleInterval(of candles: [ChartCandle], near index: Int) -> TimeInterval? {
@@ -84,7 +115,7 @@ public enum GridTicks {
     }
 
     /// Time ticks for the visible index range `lo`..`hi`, at boundaries that suit the zoom level.
-    /// Steps grow with zoom-out so labels stay at least `minSpacing` points apart.
+    /// Steps grow with zoom-out so labels stay at least `minSpacing` points apart (a little less for quarters and leap years).
     public static func timeAxis(candles: [ChartCandle], lo: Double, hi: Double, widthPoints: Double,
                                 minSpacing: Double = 90, timeZone: TimeZone = .current) -> TimeAxis? {
         guard candles.count >= 2, hi > lo, widthPoints > 0 else { return nil }
@@ -92,14 +123,17 @@ public enum GridTicks {
         guard let dt = sampleInterval(of: candles, near: a) else { return nil }
         let pointsPerIndex = widthPoints / (hi - lo)
         let minStep = Swift.max(dt, minSpacing / pointsPerIndex * dt)
-        let step = timeSteps.first { $0 >= minStep } ?? timeSteps[timeSteps.count - 1]
+        let timeZone = isDaily(candles[a], interval: dt) ? .gmt : timeZone
 
         let anchor = candles[a].time.timeIntervalSince1970
         func time(at index: Double) -> Double { anchor + (index - 0.5 - Double(a)) * dt }
         func index(at time: Double) -> Double { Double(a) + 0.5 + (time - anchor) / dt }
 
         let tLo = time(at: lo), tHi = time(at: hi)
-        let shift = step == 604_800 ? 4 * 86400.0 : 0 // the epoch is a Thursday; weeks start on Monday
+        guard let step = timeSteps.first(where: { $0 >= minStep }) else {
+            return monthAxis(from: tLo, to: tHi, minStep: minStep, timeZone: timeZone, index: index)
+        }
+        let shift = step >= 604_800 ? 4 * 86400.0 : 0 // the epoch is a Thursday; weeks start on Monday
         // Local-time offset per instant, so ticks stay on local boundaries on both sides of a DST change.
         func offset(at t: Double) -> Double { Double(timeZone.secondsFromGMT(for: Date(timeIntervalSince1970: t))) }
         // UTC time of local tick k, correcting the offset once in case the first guess crossed a DST change.
@@ -132,6 +166,29 @@ public enum GridTicks {
             return TimeTick(index: index(at: t), date: date, isMajor: isMajor, label: label(for: date, step: step, calendar: calendar))
         }
         return TimeAxis(step: step, ticks: ticks)
+    }
+
+    /// Ticks at the start of every month, quarter, year and so on. January shows the year.
+    private static func monthAxis(from tLo: Double, to tHi: Double, minStep: Double, timeZone: TimeZone,
+                                  index: (Double) -> Double) -> TimeAxis {
+        // The shortest month has 28 days, and a quarter that starts in January 90 or 91.
+        let months = monthSteps.first { Double($0) * ($0 == 1 ? 28 : 30) * 86400 >= minStep } ?? monthSteps[monthSteps.count - 1]
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = timeZone
+        let first = calendar.dateComponents([.year, .month], from: Date(timeIntervalSince1970: tLo))
+        var month = ((first.year ?? 1970) * 12 + (first.month ?? 1) - 1) / months * months
+        var ticks: [TimeTick] = []
+        while ticks.count < 400, let date = calendar.date(from: DateComponents(year: month / 12, month: month % 12 + 1)),
+              date.timeIntervalSince1970 <= tHi {
+            let t = date.timeIntervalSince1970
+            if t >= tLo {
+                let isJanuary = month % 12 == 0
+                ticks.append(TimeTick(index: index(t), date: date, isMajor: isJanuary,
+                                      label: isJanuary ? String(month / 12) : monthNames[month % 12]))
+            }
+            month += months
+        }
+        return TimeAxis(step: Double(months) * 30.436875 * 86400, ticks: ticks)
     }
 
     private static let monthNames = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -180,14 +237,18 @@ public struct GridAxes: Sendable, Equatable {
         return make(range: range, candles: candles, lo: lo, hi: hi, size: size, timeZone: timeZone)
     }
 
+    static func priceTickCount(height: CGFloat) -> Int { Swift.min(Swift.max(Int(height / 64), 2), 14) }
+
     public static func make(range: (min: Double, max: Double), candles: [ChartCandle], lo: Double, hi: Double,
                             size: CGSize, timeZone: TimeZone = .current) -> GridAxes? {
         guard size.width > 0, size.height > 0, range.max > range.min else { return nil }
-        let target = Swift.min(Swift.max(Int(size.height / 64), 2), 14)
+        let target = priceTickCount(height: size.height)
         return GridAxes(
             valueMin: range.min, valueMax: range.max, lo: lo, hi: hi,
             price: GridTicks.priceAxis(min: range.min, max: range.max, targetCount: target),
-            time: GridTicks.timeAxis(candles: candles, lo: lo, hi: hi, widthPoints: Double(size.width), timeZone: timeZone))
+            time: GridTicks.timeAxis(candles: candles, lo: lo, hi: hi, widthPoints: Double(size.width),
+                                     // Narrow charts have room for more than two labels only if they stand closer.
+                                     minSpacing: Swift.min(Swift.max(Double(size.width) / 5, 64), 90), timeZone: timeZone))
     }
 }
 
