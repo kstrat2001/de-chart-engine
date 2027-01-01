@@ -32,7 +32,7 @@ targets:
         PRODUCT_NAME: DEChart
         PRODUCT_BUNDLE_IDENTIFIER: com.darklyenergized.dechart
         GENERATE_INFOPLIST_FILE: YES
-        MARKETING_VERSION: "0.2.0"
+        MARKETING_VERSION: "0.2.1"
         CURRENT_PROJECT_VERSION: "1"
         INFOPLIST_KEY_CFBundleDisplayName: DE Chart
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.finance

@@ -62,7 +62,7 @@ DEChartEngine is distributed with Swift Package Manager.
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/kstrat2001/de-chart-engine", from: "0.2.0"),
+    .package(url: "https://github.com/kstrat2001/de-chart-engine", from: "0.2.1"),
 ],
 targets: [
     .target(
