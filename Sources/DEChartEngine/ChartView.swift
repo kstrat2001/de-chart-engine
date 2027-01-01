@@ -21,7 +21,9 @@ public struct ChartView: View {
     // Each gesture keeps its own anchor, so ending one while the other is still active doesn't re-anchor it.
     @State private var dragStart: (viewport: ChartViewport, x: CGFloat)?
     @State private var magnifyStart: ChartViewport?
-    @State private var priceScaleAnchor: (min: Double, max: Double)?
+    /// Goes back to false also when the system cancels the pinch, which ends without `onEnded`.
+    @GestureState private var isPinching = false
+    @State private var priceStretch: PriceStretch?
     @State private var liveState = ChartLiveState()
     @State private var crosshairState = CrosshairState()
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -242,6 +244,7 @@ public struct ChartView: View {
                 #endif
                 .simultaneousGesture(
                     MagnifyGesture()
+                        .updating($isPinching) { _, isPinching, _ in isPinching = true }
                         .onChanged { value in
                             guard !crosshairState.isHeld else { return magnifyStart = nil }
                             let start = magnifyStart ?? viewport
@@ -264,6 +267,7 @@ public struct ChartView: View {
                 .gesture(CrosshairHold(state: crosshairState, isEnabled: style.showsCrosshair && effects.isEnabled("crosshair")))
                 #endif
         }
+        .onChange(of: isPinching) { _, isPinching in if !isPinching { magnifyStart = nil } }
         .onChange(of: viewport.lostItsCandles, initial: true) { _, lost in if lost { viewport = viewport } }
     }
 
@@ -278,10 +282,10 @@ public struct ChartView: View {
     private func drag(from start: CGPoint, by translation: CGSize, plot: CGSize, pricesFrom: CGFloat) {
         guard !crosshairState.isHeld, magnifyStart == nil else { return endDrag() }
         var vp = viewport
-        if priceScaleAnchor != nil || dragStart == nil && start.x > pricesFrom {
-            guard let anchor = priceScaleAnchor ?? currentPriceRange() else { return }
-            priceScaleAnchor = anchor
-            vp.scalePriceAxis(by: exp(Double(translation.height) * 0.006), around: anchor)
+        if priceStretch != nil || dragStart == nil && start.x > pricesFrom {
+            guard let stretch = priceStretch ?? currentPriceRange().map({ PriceStretch(range: $0, from: translation.height) }) else { return }
+            priceStretch = stretch
+            vp.scalePriceAxis(by: stretch.factor(at: translation.height), around: stretch.range)
         } else {
             // From where the drag was noticed, so the chart doesn't jump by the distance before that.
             let from = dragStart ?? (viewport, translation.width)
@@ -294,7 +298,7 @@ public struct ChartView: View {
 
     private func endDrag() {
         dragStart = nil
-        priceScaleAnchor = nil
+        priceStretch = nil
     }
 
     /// The live price and the ends of the price axis, as their labels write them.

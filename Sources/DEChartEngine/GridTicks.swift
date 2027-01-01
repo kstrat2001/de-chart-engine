@@ -71,7 +71,8 @@ public enum GridTicks {
                 return Swift.max(most, digits)
             }
         }
-        return Swift.min(Swift.max(own ?? 0, axisDigits, 0), 8)
+        // The formatter's own limit is far higher, but nobody can read that.
+        return Swift.min(Swift.max(own ?? 0, axisDigits, 0), 20)
     }
 
     // MARK: Time

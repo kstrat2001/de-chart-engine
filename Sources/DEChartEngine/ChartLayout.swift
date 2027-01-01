@@ -71,6 +71,15 @@ struct LiveStateObserver: View {
     }
 }
 
+/// A drag on the prices, from where it began: farther apart down, closer together up.
+struct PriceStretch {
+    let range: (min: Double, max: Double)
+    /// How far the finger had moved by then. Not 0 when the drag goes on after a pinch.
+    let from: CGFloat
+
+    func factor(at height: CGFloat) -> Double { exp(Double(height - from) * 0.006) }
+}
+
 #if os(iOS)
 /// A drag with one finger. A drag gesture would also follow the two fingers of a pinch, and undo its zoom.
 struct OneFingerPan: UIGestureRecognizerRepresentable {

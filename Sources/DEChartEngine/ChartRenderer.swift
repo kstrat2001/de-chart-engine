@@ -1021,6 +1021,8 @@ final class ChartRenderCore: @unchecked Sendable {
         let showCandles = series.contains(.candles) && !candles.isEmpty
         let showLine = series.contains(.line) && line.count >= 2
         let count = max(candles.count, line.count)
+        // Nothing to draw, so the price of the data before must go too.
+        if count == 0 { state.liveState?.set(ChartLiveState.Snapshot()) }
         let (lo, hi) = state.viewport.visibleRange(candleCount: count)
         let first = max(0, Int(lo.rounded(.down)))
         let last = Int(hi.rounded(.up))

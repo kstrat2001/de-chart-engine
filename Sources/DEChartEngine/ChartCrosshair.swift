@@ -98,7 +98,7 @@ public enum ChartCrosshair {
     /// Decimals that show a price within `span`.
     static func axisDigits(span: Double) -> Int {
         let step = span > 0 ? GridTicks.niceStep(span: span, targetCount: 6) : 0.01
-        return min(max(0, Int(-floor(log10(max(step, 1e-12)) + 1e-9))), 8)
+        return min(max(0, Int(-floor(log10(max(step, 1e-12)) + 1e-9))), 12)
     }
 
     /// Formats candle open-to-close delta and percentage change.

@@ -96,7 +96,7 @@ public final class ChartLiveState: @unchecked Sendable {
 
             if price.isFinite != other.price.isFinite { return false }
             if price.isFinite {
-                let priceTol = pow(10.0, -Double(min(max(fractionDigits, 0), 8) + 2))
+                let priceTol = pow(10.0, -Double(min(max(fractionDigits, 0), 20) + 2))
                 if abs(price - other.price) >= priceTol { return false }
             }
 

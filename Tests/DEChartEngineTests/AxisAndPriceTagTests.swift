@@ -151,6 +151,40 @@ import Testing
         #expect(try text(close: 59.5, digits: 3) == (59.5).formatted(.number.precision(.fractionLength(3))))
     }
 
+    /// The axis writes as many decimals as its steps need, and the live price never has fewer.
+    @Test func tinyPricesKeepTheirDecimals() throws {
+        let renderer = ChartRenderer(), live = ChartLiveState()
+        try #require(renderer.isReady, "renderer setup failed: \(renderer.setupError ?? "?")")
+        renderer.candles = candles(close: 1.2345e-9)
+        renderer.liveState = live
+        _ = try #require(renderer.snapshot(width: 400, height: 400))
+        let state = live.snapshot, min = try #require(state.axisMin), max = try #require(state.axisMax)
+        #expect(state.fractionDigits >= GridTicks.priceAxis(min: min, max: max, targetCount: 3).fractionDigits)
+        #expect(live.text.contains(where: { "123456789".contains($0) }), "\(live.text) is not zero")
+        #expect(ChartCrosshair.axisDigits(span: max - min) >= 10)
+    }
+
+    /// The price of the market before must not stay on an empty chart.
+    @Test func emptyChartHasNoPriceTag() throws {
+        let renderer = ChartRenderer(), live = ChartLiveState()
+        try #require(renderer.isReady, "renderer setup failed: \(renderer.setupError ?? "?")")
+        renderer.candles = candles()
+        renderer.liveState = live
+        _ = try #require(renderer.snapshot(width: 400, height: 400))
+        #expect(live.snapshot.isVisible)
+        renderer.candles = []
+        _ = renderer.snapshot(width: 400, height: 400)
+        #expect(!live.snapshot.isVisible)
+    }
+
+    /// A stretch that goes on after a pinch starts from there. The finger's way before that is done.
+    @Test func stretchingPricesResumesWhereItIs() {
+        var stretch = PriceStretch(range: (90, 110), from: 0)
+        #expect(stretch.factor(at: 0) == 1 && stretch.factor(at: 100) > 1 && stretch.factor(at: -100) < 1)
+        stretch = PriceStretch(range: (80, 120), from: 200)
+        #expect(stretch.factor(at: 200) == 1)
+    }
+
     // MARK: Dates
 
     @Test func labelsOfALongDailyChartDoNotTouch() async throws {
